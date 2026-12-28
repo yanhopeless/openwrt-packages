@@ -363,6 +363,10 @@ PYEOF
       fi
       printf '%s\t%s\t%s\n' "$pkg" "$reason" "logs/${pkg}.log" >> /staging/failed.tsv
       log "  FAIL ${pkg}: ${reason}"
+      # Keep only the trailing 400 lines so failure logs stay tiny (<64 KB) on GitHub Pages
+      if [ -f "$log_file" ] && [ "$(wc -c < "$log_file")" -gt 65536 ]; then
+        tail -n 400 "$log_file" > "${log_file}.tail" && mv -f "${log_file}.tail" "$log_file"
+      fi
     fi
   done
 

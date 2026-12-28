@@ -631,23 +631,77 @@ jobs:
           set -euo pipefail
           rm -rf _site /tmp/live-catalog.json
           mkdir -p "_site/${OPENWRT_SERIES}"
-          if LIVE_CAT="$(curl -fsSL --max-time 15 "${PAGES_BASE}/catalog.json" 2>/dev/null)"; then
-            printf '%s\n' "$LIVE_CAT" > /tmp/live-catalog.json
-            echo "$LIVE_CAT" | jq -r '.arches[]?.arch' | while IFS= read -r a; do
-              [ -n "$a" ] || continue
-              mkdir -p "_site/${OPENWRT_SERIES}/${a}/logs"
-              if curl -fsSL --max-time 15 -o "_site/${OPENWRT_SERIES}/${a}/manifest.json" "${PAGES_BASE}/${OPENWRT_SERIES}/${a}/manifest.json"; then
-                curl -fsSL --max-time 15 -o "_site/${OPENWRT_SERIES}/${a}/sha256sums" "${PAGES_BASE}/${OPENWRT_SERIES}/${a}/sha256sums" || true
-                jq -r '.failed[]?.log // empty' "_site/${OPENWRT_SERIES}/${a}/manifest.json" | while IFS= read -r log_rel; do
-                  [ -n "$log_rel" ] || continue
-                  mkdir -p "_site/${OPENWRT_SERIES}/${a}/$(dirname "$log_rel")"
-                  curl -fsSL --max-time 15 -o "_site/${OPENWRT_SERIES}/${a}/${log_rel}" "${PAGES_BASE}/${OPENWRT_SERIES}/${a}/${log_rel}" || true
-                done
-              else
-                rm -rf "_site/${OPENWRT_SERIES}/${a}"
-              fi
-            done
-          fi
+          python3 - <<'PYEOF'
+          import concurrent.futures, json, os, urllib.request
+          from pathlib import Path
+
+          base = os.environ["PAGES_BASE"].rstrip("/")
+          series = os.environ["OPENWRT_SERIES"]
+          site = Path("_site") / series
+          site.mkdir(parents=True, exist_ok=True)
+
+          def fetch_bytes(url, max_tail=None):
+              headers = {"User-Agent": "openwrt-packages-ci"}
+              if max_tail:
+                  headers["Range"] = f"bytes=-{max_tail}"
+              req = urllib.request.Request(url, headers=headers)
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      return r.read()
+              except Exception:
+                  if max_tail:
+                      try:
+                          req2 = urllib.request.Request(url, headers={"User-Agent": "openwrt-packages-ci"})
+                          with urllib.request.urlopen(req2, timeout=15) as r2:
+                              data = r2.read()
+                              return data[-max_tail:]
+                      except Exception:
+                          return None
+                  return None
+
+          cat_bytes = fetch_bytes(f"{base}/catalog.json")
+          if not cat_bytes:
+              print("No existing catalog.json on Pages yet.")
+              raise SystemExit(0)
+
+          Path("/tmp/live-catalog.json").write_bytes(cat_bytes)
+          cat = json.loads(cat_bytes)
+          arches = [a["arch"] for a in cat.get("arches", []) if a.get("arch")]
+          print(f"Downloading metadata for {len(arches)} existing arches in parallel...")
+
+          def sync_arch(arch):
+              adir = site / arch
+              (adir / "logs").mkdir(parents=True, exist_ok=True)
+              mbytes = fetch_bytes(f"{base}/{series}/{arch}/manifest.json")
+              if not mbytes:
+                  return (arch, False, 0)
+              (adir / "manifest.json").write_bytes(mbytes)
+              sbytes = fetch_bytes(f"{base}/{series}/{arch}/sha256sums")
+              if sbytes:
+                  (adir / "sha256sums").write_bytes(sbytes)
+              log_cnt = 0
+              try:
+                  m = json.loads(mbytes)
+                  for f in m.get("failed", []):
+                      log_rel = f.get("log")
+                      if not log_rel:
+                          continue
+                      lbytes = fetch_bytes(f"{base}/{series}/{arch}/{log_rel}", max_tail=65536)
+                      if lbytes:
+                          dest = adir / log_rel
+                          dest.parent.mkdir(parents=True, exist_ok=True)
+                          dest.write_bytes(lbytes)
+                          log_cnt += 1
+              except Exception:
+                  pass
+              return (arch, True, log_cnt)
+
+          with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+              results = list(ex.map(sync_arch, arches))
+          ok = sum(1 for _, good, _ in results if good)
+          logs = sum(c for _, _, c in results)
+          print(f"Synced {ok}/{len(arches)} arches and {logs} failure logs (<=64KB each).")
+          PYEOF
 
       - name: Download newly built metadata artifacts
         if: needs.check.outputs.build_mode != 'pages_only'
