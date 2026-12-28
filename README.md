@@ -1,24 +1,18 @@
 # openwrt-packages
 
-基于官方 OpenWrt `25.12` SDK，在 GitHub Actions 上自动编译 [kenzok8/openwrt-packages](https://github.com/kenzok8/openwrt-packages) 全部软件包及简体中文语言包（`luci-i18n-*-zh-cn`），生成 ECDSA 签名 `.apk` 与 `packages.adb` 索引，并自动发布至 GitHub Pages。
+基于官方 OpenWrt `25.12` SDK，在 GitHub Actions 上为 **全部 35 个官方硬件架构** 自动编译 [kenzok8/openwrt-packages](https://github.com/kenzok8/openwrt-packages) 软件包及简体中文语言包（`luci-i18n-*-zh-cn`），生成 ECDSA 签名 `.apk` 与 `packages.adb` 索引。
 
-- **下载页面与软件源**：<https://yanhopeless.github.io/openwrt-packages/>
-- **自动编译计划**：每周三、周日北京时间 `01:00`（上游提交无变化时自动跳过，支持手动 `workflow_dispatch` 触发与切换版本）
-
-## 支持架构
-
-| 架构 | OpenWrt Target | 索引地址 |
-| :--- | :--- | :--- |
-| `aarch64_cortex-a53` | `mediatek/filogic` | `https://yanhopeless.github.io/openwrt-packages/25.12/aarch64_cortex-a53/packages.adb` |
-| `x86_64` | `x86/64` | `https://yanhopeless.github.io/openwrt-packages/25.12/x86_64/packages.adb` |
-| `aarch64_generic` | `armsr/armv8` | `https://yanhopeless.github.io/openwrt-packages/25.12/aarch64_generic/packages.adb` |
+- **下载网页（35 架构切换）**：<https://yanhopeless.github.io/openwrt-packages/>
+- **分架构 Releases**：<https://github.com/yanhopeless/openwrt-packages/releases>
+- **自动编译计划**：每周三、周日北京时间 `01:00`（上游无变更自动跳过；支持 `workflow_dispatch` 按 `all / popular / custom` 手动触发）
 
 ## OpenWrt 接入方式
 
-以 `aarch64_cortex-a53` 为例（其他架构替换路径中的架构名即可）：
+在路由器执行（自动读取当前设备 `DISTRIB_ARCH` 匹配对应架构源）：
 
 ```sh
-FEED="https://yanhopeless.github.io/openwrt-packages/25.12/aarch64_cortex-a53/packages.adb"
+ARCH="$(. /etc/openwrt_release && echo "$DISTRIB_ARCH")"
+FEED="https://github.com/yanhopeless/openwrt-packages/releases/download/25.12-${ARCH}/packages.adb"
 wget -O /etc/apk/keys/kenzo-oss.pem https://yanhopeless.github.io/openwrt-packages/public-key.pem
 grep -q "$FEED" /etc/apk/repositories.d/customfeeds.list || \
   echo "@kenzo $FEED" >> /etc/apk/repositories.d/customfeeds.list
@@ -30,6 +24,20 @@ apk update
 ```sh
 apk add luci-app-lucky@kenzo luci-i18n-lucky-zh-cn@kenzo
 ```
+
+## 全平台覆盖清单（35 个 OpenWrt 25.12 官方架构）
+
+| 系列 | 架构 (`DISTRIB_ARCH`) | 对应 SDK Target |
+| :--- | :--- | :--- |
+| **AArch64 (4)** | `aarch64_cortex-a53`, `aarch64_cortex-a72`, `aarch64_cortex-a76`, `aarch64_generic` | `mediatek/filogic`, `bcm27xx/bcm2711`, `bcm27xx/bcm2712`, `armsr/armv8` |
+| **x86 (3)** | `x86_64`, `i386_pentium4`, `i386_pentium-mmx` | `x86/64`, `x86/generic`, `x86/legacy` |
+| **ARM (14)** | `arm_cortex-a7_neon-vfpv4`, `arm_cortex-a9_vfpv3-d16`, `arm_cortex-a15_neon-vfpv4`, `arm_cortex-a7`, `arm_cortex-a7_vfpv4`, `arm_cortex-a9`, `arm_cortex-a9_neon`, `arm_cortex-a8_vfpv3`, `arm_cortex-a5_vfpv4`, `arm_arm1176jzf-s_vfp`, `arm_arm926ej-s`, `arm_fa526`, `arm_xscale`, `armeb_xscale` | `ipq40xx/generic`, `mvebu/cortexa9`, `armsr/armv7`, `mediatek/mt7629`, `at91/sama7`, `bcm53xx/generic`, `imx/cortexa9`, `omap/generic`, `at91/sama5`, `bcm27xx/bcm2708`, `at91/sam9x`, `gemini/generic`, `kirkwood/generic`, `ixp4xx/generic` |
+| **MIPS (9)** | `mipsel_24kc`, `mips_24kc`, `mips_mips32`, `mipsel_24kc_24kf`, `mipsel_74kc`, `mipsel_mips32`, `mips64_octeonplus`, `mips64_mips64r2`, `mips64el_mips64r2` | `ramips/mt7621`, `ath79/generic`, `bmips/bcm6318`, `pistachio/generic`, `bcm47xx/mips74k`, `bcm47xx/generic`, `octeon/generic`, `malta/be64`, `malta/le64` |
+| **RISC-V (1)** | `riscv64_generic` | `sifiveu/generic` |
+| **LoongArch (1)** | `loongarch64_generic` | `loongarch64/generic` |
+| **PowerPC (3)** | `powerpc64_e5500`, `powerpc_8548`, `powerpc_464fp` | `qoriq/generic`, `mpc85xx/p1010`, `apm821xx/nand` |
+
+完整定义见 [targets.json](targets.json)。各架构编译产出的 `.apk` 与 `packages.adb` 发布于对应 Tag `25.12-<arch>` 的 GitHub Release；网站页面仅托管索引与失败日志。
 
 ## Fork 自建说明
 
@@ -45,4 +53,4 @@ apk add luci-app-lucky@kenzo luci-i18n-lucky-zh-cn@kenzo
 
 - 源码聚合：[kenzok8/openwrt-packages](https://github.com/kenzok8/openwrt-packages)、[kenzok8/small](https://github.com/kenzok8/small)、[kenzok8/golang](https://github.com/kenzok8/golang)
 - 编译工具链：[OpenWrt Official SDK](https://downloads.openwrt.org/)
-- 本仓库构建脚本与静态下载页面采用 MIT License；编译产出的各软件包遵循其上游各自开源协议。
+- 本仓库构建脚本与下载页面采用 MIT License；编译产出的各软件包遵循其上游各自开源协议。

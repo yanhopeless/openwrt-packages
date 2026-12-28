@@ -122,17 +122,16 @@ make defconfig >/dev/null 2>&1 || make defconfig >/dev/null
 SEL_COUNT="$(grep -c '^CONFIG_PACKAGE_.*=m$' .config || true)"
 log "Configured ${SEL_COUNT} module packages in .config."
 
+# Pre-build Go host toolchain only when at least one selected kenzo Go package is supported on this arch
 NEED_GO=0
-if [ -z "${ONLY_PKGS:-}" ]; then
-  NEED_GO=1
-else
-  for p in "${ALL_PKGS[@]}"; do
-    if grep -q 'golang-package\.mk' "package/feeds/kenzo/${p}/Makefile" 2>/dev/null; then
+for p in "${ALL_PKGS[@]}"; do
+  if grep -q 'golang-package\.mk' "package/feeds/kenzo/${p}/Makefile" 2>/dev/null; then
+    if grep -q "^CONFIG_PACKAGE_${p}=m$" .config 2>/dev/null; then
       NEED_GO=1
       break
     fi
-  done
-fi
+  fi
+done
 
 if [ "$NEED_GO" -eq 1 ] && [ -d package/feeds/packages/golang ]; then
   log "Pre-building golang/host toolchain (-j${BUILD_JOBS})..."

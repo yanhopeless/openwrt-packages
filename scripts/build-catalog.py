@@ -4,12 +4,11 @@ import argparse
 import json
 from pathlib import Path
 
-ARCH_ORDER = ["aarch64_cortex-a53", "x86_64", "aarch64_generic"]
-
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--site-dir", required=True)
+    ap.add_argument("--targets-file", required=True)
     ap.add_argument("--series", required=True)
     ap.add_argument("--release", required=True)
     ap.add_argument("--kenzo-commit", default="")
@@ -17,6 +16,10 @@ def main() -> None:
     ap.add_argument("--golang-commit", default="")
     ap.add_argument("--built-at", required=True)
     args = ap.parse_args()
+
+    targets_list = json.loads(Path(args.targets_file).read_text(encoding="utf-8"))
+    order_map = {t["arch"]: idx for idx, t in enumerate(targets_list)}
+    family_map = {t["arch"]: t.get("family", "Other") for t in targets_list}
 
     site = Path(args.site_dir)
     series_dir = site / args.series
@@ -29,6 +32,7 @@ def main() -> None:
             arches.append(
                 {
                     "arch": arch,
+                    "family": m.get("family") or family_map.get(arch, "Other"),
                     "target": m.get("target", ""),
                     "release": m.get("openwrt_release", args.release),
                     "series": m.get("openwrt_series", args.series),
@@ -37,17 +41,12 @@ def main() -> None:
                     "total_bytes": m.get("total_bytes", 0),
                     "built_at": m.get("built_at", args.built_at),
                     "duration_human": m.get("duration_human", ""),
-                    "base_path": f"{args.series}/{arch}",
+                    "meta_path": f"{args.series}/{arch}",
+                    "download_base": m.get("download_base", f"{args.series}/{arch}"),
                 }
             )
 
-    def sort_key(item: dict) -> tuple[int, str]:
-        try:
-            return (ARCH_ORDER.index(item["arch"]), item["arch"])
-        except ValueError:
-            return (999, item["arch"])
-
-    arches.sort(key=sort_key)
+    arches.sort(key=lambda item: (order_map.get(item["arch"], 999), item["arch"]))
 
     catalog = {
         "openwrt_release": args.release,
@@ -56,6 +55,7 @@ def main() -> None:
         "small_commit": args.small_commit[:12],
         "golang_commit": args.golang_commit[:12],
         "built_at": args.built_at,
+        "arch_count": len(arches),
         "default_arch": arches[0]["arch"] if arches else "aarch64_cortex-a53",
         "arches": arches,
     }

@@ -11,16 +11,20 @@ on:
         required: true
         default: "25.12.7"
         type: string
-      arches:
-        description: "Architectures to build"
+      scope:
+        description: "Architecture scope to build"
         required: true
         default: "all"
         type: choice
         options:
           - all
-          - aarch64_cortex-a53
-          - x86_64
-          - aarch64_generic
+          - popular
+          - custom
+      custom_arches:
+        description: "Comma-separated arches (only when scope=custom, e.g. aarch64_cortex-a53,x86_64)"
+        required: false
+        default: ""
+        type: string
       force_rebuild:
         description: "Force rebuild even if upstream commits are unchanged"
         required: false
@@ -32,7 +36,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
 
@@ -56,11 +60,15 @@ jobs:
       golang_commit: ${{ steps.meta.outputs.golang_commit }}
       matrix: ${{ steps.meta.outputs.matrix }}
     steps:
-      - name: Query upstream revisions & compare live catalog
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Query upstream revisions & generate 35-arch matrix
         id: meta
         env:
           INPUT_RELEASE: ${{ inputs.openwrt_release }}
-          INPUT_ARCHES: ${{ inputs.arches }}
+          INPUT_SCOPE: ${{ inputs.scope }}
+          INPUT_CUSTOM: ${{ inputs.custom_arches }}
           INPUT_FORCE: ${{ inputs.force_rebuild }}
           EVENT_NAME: ${{ github.event_name }}
           PAGES_CATALOG_URL: "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/catalog.json"
@@ -68,7 +76,7 @@ jobs:
           set -euo pipefail
           RELEASE="${INPUT_RELEASE:-$DEFAULT_OPENWRT_RELEASE}"
           SERIES="$(echo "$RELEASE" | cut -d. -f1,2)"
-          ARCHES="${INPUT_ARCHES:-all}"
+          SCOPE="${INPUT_SCOPE:-all}"
 
           KENZO_REV="$(git ls-remote "$KENZO_REPO" HEAD | awk '{print $1}')"
           SMALL_REV="$(git ls-remote "$SMALL_REPO" HEAD | awk '{print $1}')"
@@ -88,19 +96,30 @@ jobs:
             fi
           fi
 
-          MATRIX="$(python3 - "$ARCHES" <<'PYEOF'
+          MATRIX="$(python3 - "$SCOPE" "$INPUT_CUSTOM" <<'PYEOF'
           import json, sys
-          choice = sys.argv[1]
-          all_targets = [
-              {"arch": "aarch64_cortex-a53", "target": "mediatek", "subtarget": "filogic"},
-              {"arch": "x86_64",             "target": "x86",      "subtarget": "64"},
-              {"arch": "aarch64_generic",    "target": "armsr",    "subtarget": "armv8"},
-          ]
-          selected = all_targets if choice == "all" else [t for t in all_targets if t["arch"] == choice]
+          from pathlib import Path
+
+          scope = sys.argv[1]
+          custom_raw = sys.argv[2]
+          targets = json.loads(Path("targets.json").read_text(encoding="utf-8"))
+
+          if scope == "popular":
+              selected = [t for t in targets if t.get("tier") == "popular"]
+          elif scope == "custom" and custom_raw.strip():
+              wanted = {x.strip() for x in custom_raw.split(",") if x.strip()}
+              selected = [t for t in targets if t["arch"] in wanted]
+          else:
+              selected = targets
+
+          if not selected:
+              raise SystemExit(f"No matching architectures for scope={scope} custom={custom_raw}")
+
           print(json.dumps({"include": selected}, separators=(",", ":")))
           PYEOF
           )"
 
+          echo "Selected architectures: $(echo "$MATRIX" | jq '.include | length')"
           {
             echo "should_build=${SHOULD_BUILD}"
             echo "openwrt_release=${RELEASE}"
@@ -119,6 +138,7 @@ jobs:
     timeout-minutes: 330
     strategy:
       fail-fast: false
+      max-parallel: 15
       matrix: ${{ fromJson(needs.check.outputs.matrix) }}
     steps:
       - name: Checkout repository
@@ -138,12 +158,6 @@ jobs:
       - name: Build Debian 12 OpenWrt SDK image
         run: docker build -t openwrt-sdk-builder:bookworm .
 
-      - name: Cache OpenWrt SDK tarball
-        uses: actions/cache@v4
-        with:
-          path: cache/sdk
-          key: sdk-${{ needs.check.outputs.openwrt_release }}-${{ matrix.target }}-${{ matrix.subtarget }}
-
       - name: Download OpenWrt SDK tarball
         id: sdk
         env:
@@ -154,13 +168,10 @@ jobs:
           set -euo pipefail
           mkdir -p cache/sdk
           SDK_INDEX_URL="https://downloads.openwrt.org/releases/${RELEASE}/targets/${TARGET}/${SUBTARGET}/"
-          SDK_FILE="$(ls -1 cache/sdk/ 2>/dev/null | grep -E "^openwrt-sdk-${RELEASE}-${TARGET}-${SUBTARGET}_.*\.Linux-x86_64\.tar\.zst$" | head -n1 || true)"
-          if [ -z "$SDK_FILE" ]; then
-            SDK_FILE="$(curl -fsSL --retry 3 "$SDK_INDEX_URL" | grep -oE "openwrt-sdk-${RELEASE}-${TARGET}-${SUBTARGET}_[^\"]+Linux-x86_64\.tar\.zst" | head -n1)"
-            [ -n "$SDK_FILE" ] || { echo "SDK tarball not found at ${SDK_INDEX_URL}" >&2; exit 1; }
-            curl -fSL --retry 3 -o "cache/sdk/${SDK_FILE}.part" "${SDK_INDEX_URL}${SDK_FILE}"
-            mv "cache/sdk/${SDK_FILE}.part" "cache/sdk/${SDK_FILE}"
-          fi
+          SDK_FILE="$(curl -fsSL --retry 3 "$SDK_INDEX_URL" | grep -oE "openwrt-sdk-${RELEASE}-${TARGET}-${SUBTARGET}_[^\"]+Linux-x86_64\.tar\.zst" | head -n1)"
+          [ -n "$SDK_FILE" ] || { echo "SDK tarball not found at ${SDK_INDEX_URL}" >&2; exit 1; }
+          curl -fSL --retry 3 -o "cache/sdk/${SDK_FILE}.part" "${SDK_INDEX_URL}${SDK_FILE}"
+          mv "cache/sdk/${SDK_FILE}.part" "cache/sdk/${SDK_FILE}"
           echo "sdk_file=${SDK_FILE}" >> "$GITHUB_OUTPUT"
           ls -lh "cache/sdk/${SDK_FILE}"
 
@@ -190,10 +201,12 @@ jobs:
           OPENWRT_TARGET: ${{ matrix.target }}
           OPENWRT_SUBTARGET: ${{ matrix.subtarget }}
           OPENWRT_ARCH: ${{ matrix.arch }}
+          OPENWRT_FAMILY: ${{ matrix.family }}
           SDK_FILE: ${{ steps.sdk.outputs.sdk_file }}
           KENZO_COMMIT: ${{ needs.check.outputs.kenzo_commit }}
           SMALL_COMMIT: ${{ needs.check.outputs.small_commit }}
           GOLANG_COMMIT: ${{ needs.check.outputs.golang_commit }}
+          GITHUB_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           START_TS="$(date +%s)"
@@ -227,12 +240,17 @@ jobs:
           BUILT_AT="$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M CST')"
           sudo chown -R "$(id -u):$(id -g)" "out/${OPENWRT_ARCH}"
 
+          TAG="${OPENWRT_SERIES}-${OPENWRT_ARCH}"
+          DOWNLOAD_BASE="https://github.com/${GITHUB_REPO}/releases/download/${TAG}"
+
           python3 scripts/generate-manifest.py \
             --staging "out/${OPENWRT_ARCH}" \
             --release "$OPENWRT_RELEASE" \
             --series "$OPENWRT_SERIES" \
             --target "${OPENWRT_TARGET}/${OPENWRT_SUBTARGET}" \
             --arch "$OPENWRT_ARCH" \
+            --family "$OPENWRT_FAMILY" \
+            --download-base "$DOWNLOAD_BASE" \
             --kenzo-commit "$KENZO_COMMIT" \
             --small-commit "$SMALL_COMMIT" \
             --golang-commit "$GOLANG_COMMIT" \
@@ -243,11 +261,85 @@ jobs:
           rm -f "out/${OPENWRT_ARCH}/failed.tsv"
           rm -rf work .run-keys
 
-      - name: Upload architecture artifact
+          # Prepare tiny metadata-only bundle for GitHub Pages publish job
+          mkdir -p "meta/${OPENWRT_ARCH}"
+          cp -f "out/${OPENWRT_ARCH}/manifest.json" "out/${OPENWRT_ARCH}/sha256sums" "meta/${OPENWRT_ARCH}/"
+          cp -a "out/${OPENWRT_ARCH}/logs" "meta/${OPENWRT_ARCH}/"
+
+      - name: Publish rolling GitHub Release (${{ needs.check.outputs.openwrt_series }}-${{ matrix.arch }})
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPENWRT_RELEASE: ${{ needs.check.outputs.openwrt_release }}
+          OPENWRT_SERIES: ${{ needs.check.outputs.openwrt_series }}
+          OPENWRT_TARGET: ${{ matrix.target }}
+          OPENWRT_SUBTARGET: ${{ matrix.subtarget }}
+          OPENWRT_ARCH: ${{ matrix.arch }}
+          KENZO_COMMIT: ${{ needs.check.outputs.kenzo_commit }}
+        run: |
+          set -euo pipefail
+          TAG="${OPENWRT_SERIES}-${OPENWRT_ARCH}"
+          OUT_DIR="out/${OPENWRT_ARCH}"
+          PKG_COUNT="$(jq -r '.package_count' "${OUT_DIR}/manifest.json")"
+          FAIL_COUNT="$(jq -r '.failed_count' "${OUT_DIR}/manifest.json")"
+          BUILT_AT="$(jq -r '.built_at' "${OUT_DIR}/manifest.json")"
+
+          NOTES="OpenWrt ${OPENWRT_RELEASE} (${OPENWRT_TARGET}/${OPENWRT_SUBTARGET}, \`${OPENWRT_ARCH}\`) · ${PKG_COUNT} packages (${FAIL_COUNT} failed) · kenzo \`${KENZO_COMMIT:0:12}\` · ${BUILT_AT}"
+
+          # Small jitter to avoid parallel release API bursts
+          sleep $((RANDOM % 8))
+
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "OpenWrt ${OPENWRT_SERIES} · ${OPENWRT_ARCH}" \
+              --notes "$NOTES" \
+              --latest=false
+          else
+            gh release edit "$TAG" \
+              --title "OpenWrt ${OPENWRT_SERIES} · ${OPENWRT_ARCH}" \
+              --notes "$NOTES"
+          fi
+
+          # Upload all .apk files first, then upload packages.adb & metadata last for clean rollover
+          shopt -s nullglob
+          APKS=( "${OUT_DIR}"/*.apk )
+          shopt -u nullglob
+
+          if [ "${#APKS[@]}" -gt 0 ]; then
+            for attempt in 1 2 3; do
+              if gh release upload "$TAG" "${APKS[@]}" --clobber; then
+                break
+              fi
+              echo "Retry upload APKs (attempt ${attempt})..."
+              sleep $((attempt * 10))
+            done
+          fi
+
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" \
+              "${OUT_DIR}/packages.adb" \
+              "${OUT_DIR}/sha256sums" \
+              "${OUT_DIR}/manifest.json" \
+              --clobber; then
+              break
+            fi
+            sleep $((attempt * 10))
+          done
+
+          # Prune obsolete .apk assets from previous builds
+          KEEP_LIST="$(cd "$OUT_DIR" && ls -1 *.apk packages.adb sha256sums manifest.json 2>/dev/null)"
+          EXISTING="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+          while IFS= read -r asset; do
+            [ -n "$asset" ] || continue
+            if ! echo "$KEEP_LIST" | grep -Fxq "$asset"; then
+              gh release delete-asset "$TAG" "$asset" -y || true
+            fi
+          done <<< "$EXISTING"
+
+      - name: Upload metadata artifact for GitHub Pages
         uses: actions/upload-artifact@v4
         with:
-          name: apk-${{ matrix.arch }}
-          path: out/${{ matrix.arch }}
+          name: meta-${{ matrix.arch }}
+          path: meta/${{ matrix.arch }}
           retention-days: 3
 
   publish:
@@ -262,10 +354,27 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download built artifacts
+      - name: Download existing Pages metadata (preserve untouched arches on partial runs)
+        env:
+          OPENWRT_SERIES: ${{ needs.check.outputs.openwrt_series }}
+          PAGES_BASE: "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}"
+        run: |
+          set -euo pipefail
+          rm -rf _site
+          mkdir -p "_site/${OPENWRT_SERIES}"
+          if LIVE_CAT="$(curl -fsSL --max-time 15 "${PAGES_BASE}/catalog.json" 2>/dev/null)"; then
+            echo "$LIVE_CAT" | jq -r '.arches[]?.arch' | while IFS= read -r a; do
+              [ -n "$a" ] || continue
+              mkdir -p "_site/${OPENWRT_SERIES}/${a}/logs"
+              curl -fsSL --max-time 15 -o "_site/${OPENWRT_SERIES}/${a}/manifest.json" "${PAGES_BASE}/${OPENWRT_SERIES}/${a}/manifest.json" || rm -rf "_site/${OPENWRT_SERIES}/${a}"
+              curl -fsSL --max-time 15 -o "_site/${OPENWRT_SERIES}/${a}/sha256sums" "${PAGES_BASE}/${OPENWRT_SERIES}/${a}/sha256sums" || true
+            done
+          fi
+
+      - name: Download newly built metadata artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: apk-*
+          pattern: meta-*
           path: downloaded
 
       - name: Assemble GitHub Pages site
@@ -277,29 +386,28 @@ jobs:
           GOLANG_COMMIT: ${{ needs.check.outputs.golang_commit }}
         run: |
           set -euo pipefail
-          rm -rf _site
-          mkdir -p "_site/${OPENWRT_SERIES}"
           touch _site/.nojekyll
           cp -f web/index.html web/style.css web/app.js web/favicon.svg _site/
           cp -f keys/public-key.pem _site/public-key.pem
 
-          ARCH_FOUND=0
-          for d in downloaded/apk-*; do
+          for d in downloaded/meta-*; do
             [ -d "$d" ] || continue
-            arch="${d##*/apk-}"
-            [ -s "${d}/packages.adb" ] || continue
+            arch="${d##*/meta-}"
+            [ -s "${d}/manifest.json" ] || continue
+            rm -rf "_site/${OPENWRT_SERIES}/${arch}"
             mv "$d" "_site/${OPENWRT_SERIES}/${arch}"
-            ARCH_FOUND="$((ARCH_FOUND + 1))"
           done
 
-          if [ "$ARCH_FOUND" -eq 0 ]; then
-            echo "ERROR: no valid architecture artifact available to publish." >&2
+          ARCH_COUNT="$(find "_site/${OPENWRT_SERIES}" -maxdepth 2 -name manifest.json | wc -l)"
+          if [ "$ARCH_COUNT" -eq 0 ]; then
+            echo "ERROR: no architecture manifest available to publish." >&2
             exit 1
           fi
 
           BUILT_AT="$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M CST')"
           python3 scripts/build-catalog.py \
             --site-dir _site \
+            --targets-file targets.json \
             --series "$OPENWRT_SERIES" \
             --release "$OPENWRT_RELEASE" \
             --kenzo-commit "$KENZO_COMMIT" \
@@ -307,8 +415,8 @@ jobs:
             --golang-commit "$GOLANG_COMMIT" \
             --built-at "$BUILT_AT"
 
-          du -sh _site "_site/${OPENWRT_SERIES}"/*
-          cat _site/catalog.json
+          du -sh _site
+          jq '{openwrt_release, arch_count, built_at}' _site/catalog.json
 
       - name: Configure Pages
         uses: actions/configure-pages@v5

@@ -48,6 +48,8 @@ def main() -> None:
     ap.add_argument("--series", required=True)
     ap.add_argument("--target", required=True)
     ap.add_argument("--arch", required=True)
+    ap.add_argument("--family", default="")
+    ap.add_argument("--download-base", required=True)
     ap.add_argument("--kenzo-commit", default="")
     ap.add_argument("--small-commit", default="")
     ap.add_argument("--golang-commit", default="")
@@ -102,6 +104,8 @@ def main() -> None:
         "openwrt_series": args.series,
         "target": args.target,
         "arch": args.arch,
+        "family": args.family,
+        "download_base": args.download_base.rstrip("/"),
         "kenzo_commit": args.kenzo_commit[:12],
         "small_commit": args.small_commit[:12],
         "golang_commit": args.golang_commit[:12],

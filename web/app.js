@@ -31,7 +31,8 @@
   const state = {
     catalog: null,
     currentArch: null,
-    basePath: "",
+    metaPath: "",
+    downloadBase: "",
     manifest: null,
     category: "all",
     query: "",
@@ -213,7 +214,7 @@
 
       const dl = document.createElement("a");
       dl.className = "dl-link";
-      dl.href = state.basePath + "/" + p.filename;
+      dl.href = state.downloadBase + "/" + encodeURIComponent(p.filename);
       dl.setAttribute("download", p.filename);
       dl.textContent = "下载";
       actions.appendChild(dl);
@@ -221,7 +222,7 @@
       if (p.i18n_filename && getCategory(p) !== "i18n") {
         const i18nLink = document.createElement("a");
         i18nLink.className = "i18n-link";
-        i18nLink.href = state.basePath + "/" + p.i18n_filename;
+        i18nLink.href = state.downloadBase + "/" + encodeURIComponent(p.i18n_filename);
         i18nLink.setAttribute("download", p.i18n_filename);
         i18nLink.title = p.i18n_filename;
         i18nLink.textContent = "中文包";
@@ -298,7 +299,7 @@
       if (item.log) {
         const a = document.createElement("a");
         a.className = "dl-link";
-        a.href = state.basePath + "/" + item.log;
+        a.href = state.metaPath + "/" + item.log;
         a.target = "_blank";
         a.rel = "noopener";
         a.textContent = "日志";
@@ -434,9 +435,9 @@
     container.appendChild(buildPackageTable(sortItems(filtered)));
   }
 
-  function updateFeedSnippet(basePath) {
+  function updateFeedSnippet(metaPath, downloadBase) {
     const rootUrl = siteRootUrl();
-    const feedUrl = rootUrl + "/" + basePath + "/packages.adb";
+    const feedUrl = downloadBase + "/packages.adb";
     const keyUrl = rootUrl + "/public-key.pem";
     document.getElementById("setup-cmd").textContent =
       'FEED="' + feedUrl + '"\n' +
@@ -446,33 +447,38 @@
       'apk update';
 
     const navIndex = document.getElementById("nav-index");
-    navIndex.href = basePath + "/packages.adb";
+    navIndex.href = feedUrl;
     navIndex.setAttribute("download", "packages.adb");
     const navSha = document.getElementById("nav-sha");
-    navSha.href = basePath + "/sha256sums";
+    navSha.href = metaPath + "/sha256sums";
     navSha.target = "_blank";
     navSha.rel = "noopener";
   }
 
   function loadArch(archEntry, initialHash) {
     state.currentArch = archEntry.arch;
-    state.basePath = archEntry.base_path;
+    state.metaPath = archEntry.meta_path;
+    state.downloadBase = archEntry.download_base;
     state.selected.clear();
     updateBatchBar();
-    updateFeedSnippet(archEntry.base_path);
+    updateFeedSnippet(archEntry.meta_path, archEntry.download_base);
 
     const url = new URL(window.location.href);
     url.searchParams.set("arch", archEntry.arch);
     window.history.replaceState(null, "", url.toString());
     localStorage.setItem("openwrt-oss-arch", archEntry.arch);
 
-    fetch(archEntry.base_path + "/manifest.json", { cache: "no-store" })
+    fetch(archEntry.meta_path + "/manifest.json", { cache: "no-store" })
       .then((res) => {
         if (!res.ok) throw new Error("HTTP " + res.status);
         return res.json();
       })
       .then((data) => {
         state.manifest = data;
+        if (data.download_base) {
+          state.downloadBase = data.download_base;
+          updateFeedSnippet(archEntry.meta_path, data.download_base);
+        }
         const pkgs = data.packages || [];
         const failed = data.failed || [];
 
@@ -554,7 +560,7 @@
     files.forEach((p, idx) => {
       setTimeout(() => {
         const a = document.createElement("a");
-        a.href = state.basePath + "/" + p.filename;
+        a.href = state.downloadBase + "/" + encodeURIComponent(p.filename);
         a.setAttribute("download", p.filename);
         document.body.appendChild(a);
         a.click();
@@ -594,11 +600,27 @@
       state.catalog = catalog;
       const arches = catalog.arches || [];
       archSelect.innerHTML = "";
+
+      const familyOrder = ["AArch64", "x86", "ARM", "MIPS", "RISC-V", "LoongArch", "PowerPC", "Other"];
+      const byFamily = new Map();
       for (const a of arches) {
-        const opt = document.createElement("option");
-        opt.value = a.arch;
-        opt.textContent = a.arch + " (" + a.target + ")";
-        archSelect.appendChild(opt);
+        const fam = a.family || "Other";
+        if (!byFamily.has(fam)) byFamily.set(fam, []);
+        byFamily.get(fam).push(a);
+      }
+
+      for (const fam of familyOrder) {
+        const list = byFamily.get(fam);
+        if (!list || list.length === 0) continue;
+        const grp = document.createElement("optgroup");
+        grp.label = fam + " (" + list.length + ")";
+        for (const a of list) {
+          const opt = document.createElement("option");
+          opt.value = a.arch;
+          opt.textContent = a.arch + " · " + a.target + " (" + a.package_count + ")";
+          grp.appendChild(opt);
+        }
+        archSelect.appendChild(grp);
       }
 
       const paramArch = new URLSearchParams(window.location.search).get("arch");
