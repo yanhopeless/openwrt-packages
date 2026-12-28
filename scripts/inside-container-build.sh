@@ -55,34 +55,45 @@ is_skipped() {
   return 1
 }
 
-if [ -n "${ONLY_PKGS:-}" ]; then
-  for p in ${ONLY_PKGS}; do
-    [ -d "package/feeds/kenzo/${p}" ] && PKGS_BIN+=("$p")
+queue_pkg() {
+  local p="$1"
+  is_skipped "$p" && return 0
+  if [ "$p" = "quickfile" ] || [ "$p" = "luci-app-quickfile" ]; then
+    PKGS_HEAVY+=("$p")
+  elif [[ "$p" == luci-lib-* ]]; then
+    PKGS_LIB+=("$p")
+  elif [[ "$p" == luci-theme-* ]]; then
+    PKGS_THEME+=("$p")
+  elif [[ "$p" == luci-app-* ]]; then
+    PKGS_APP+=("$p")
+  else
+    PKGS_BIN+=("$p")
+  fi
+}
+
+if [ "${INCREMENTAL:-0}" = "1" ] || [ -n "${ONLY_PKGS:-}" ]; then
+  for p in ${ONLY_PKGS:-}; do
+    if [ -d "package/feeds/kenzo/${p}" ]; then
+      queue_pkg "$p"
+    else
+      log "Note: queued package '${p}' not found in feeds/kenzo (possibly removed)."
+    fi
   done
 else
   for d in package/feeds/kenzo/*; do
     [ -d "$d" ] || continue
-    p="$(basename "$d")"
-    is_skipped "$p" && continue
-    if [ "$p" = "quickfile" ] || [ "$p" = "luci-app-quickfile" ]; then
-      PKGS_HEAVY+=("$p")
-    elif [[ "$p" == luci-lib-* ]]; then
-      PKGS_LIB+=("$p")
-    elif [[ "$p" == luci-theme-* ]]; then
-      PKGS_THEME+=("$p")
-    elif [[ "$p" == luci-app-* ]]; then
-      PKGS_APP+=("$p")
-    else
-      PKGS_BIN+=("$p")
-    fi
+    queue_pkg "$(basename "$d")"
   done
 fi
 
 ALL_PKGS=("${PKGS_BIN[@]}" "${PKGS_LIB[@]}" "${PKGS_THEME[@]}" "${PKGS_APP[@]}" "${PKGS_HEAVY[@]}")
 TOTAL="${#ALL_PKGS[@]}"
-log "Queued ${TOTAL} source directories from feeds/kenzo."
+log "Mode: INCREMENTAL=${INCREMENTAL:-0} · Queued ${TOTAL} source directories from feeds/kenzo."
 
-cat > .config <<'CFG'
+: > /staging/failed.tsv
+
+if [ "$TOTAL" -gt 0 ]; then
+  cat > .config <<'CFG'
 CONFIG_USE_APK=y
 CONFIG_SIGNED_PACKAGES=y
 CONFIG_LUCI_LANG_zh_Hans=y
@@ -91,7 +102,7 @@ CONFIG_ALL_KMODS=n
 CONFIG_ALL_NONSHARED=n
 CFG
 
-python3 - "$SDK_DIR/feeds/kenzo.index" "${ALL_PKGS[@]}" >> .config <<'PYEOF'
+  python3 - "$SDK_DIR/feeds/kenzo.index" "${ALL_PKGS[@]}" >> .config <<'PYEOF'
 import sys
 from pathlib import Path
 
@@ -118,76 +129,145 @@ for pkg in sorted(set(selected)):
 print(f"# Selected {len(set(selected))} kenzo binary packages (incl. zh-cn i18n)", file=sys.stderr)
 PYEOF
 
-make defconfig >/dev/null 2>&1 || make defconfig >/dev/null
-SEL_COUNT="$(grep -c '^CONFIG_PACKAGE_.*=m$' .config || true)"
-log "Configured ${SEL_COUNT} module packages in .config."
+  make defconfig >/dev/null 2>&1 || make defconfig >/dev/null
+  SEL_COUNT="$(grep -c '^CONFIG_PACKAGE_.*=m$' .config || true)"
+  log "Configured ${SEL_COUNT} module packages in .config."
 
-# Pre-build Go host toolchain only when at least one selected kenzo Go package is supported on this arch
-NEED_GO=0
-for p in "${ALL_PKGS[@]}"; do
-  if grep -q 'golang-package\.mk' "package/feeds/kenzo/${p}/Makefile" 2>/dev/null; then
-    if grep -q "^CONFIG_PACKAGE_${p}=m$" .config 2>/dev/null; then
-      NEED_GO=1
-      break
+  # Pre-build Go host toolchain only when at least one selected kenzo Go package is supported on this arch
+  NEED_GO=0
+  for p in "${ALL_PKGS[@]}"; do
+    if grep -q 'golang-package\.mk' "package/feeds/kenzo/${p}/Makefile" 2>/dev/null; then
+      if grep -q "^CONFIG_PACKAGE_${p}=m$" .config 2>/dev/null; then
+        NEED_GO=1
+        break
+      fi
+    fi
+  done
+
+  if [ "$NEED_GO" -eq 1 ] && [ -d package/feeds/packages/golang ]; then
+    log "Pre-building golang/host toolchain (-j${BUILD_JOBS})..."
+    if ! make package/feeds/packages/golang/host/compile -j"${BUILD_JOBS}" V=s > /staging/logs/_golang-host.log 2>&1; then
+      log "WARN: golang/host pre-build failed (see logs/_golang-host.log); continuing."
+    else
+      rm -f /staging/logs/_golang-host.log
     fi
   fi
-done
 
-if [ "$NEED_GO" -eq 1 ] && [ -d package/feeds/packages/golang ]; then
-  log "Pre-building golang/host toolchain (-j${BUILD_JOBS})..."
-  if ! make package/feeds/packages/golang/host/compile -j"${BUILD_JOBS}" V=s > /staging/logs/_golang-host.log 2>&1; then
-    log "WARN: golang/host pre-build failed (see logs/_golang-host.log); continuing."
-  else
-    rm -f /staging/logs/_golang-host.log
-  fi
+  OK_SRC=0
+  FAIL_SRC=0
+  QUICKFILE_TIMED_OUT=0
+
+  for idx in "${!ALL_PKGS[@]}"; do
+    pkg="${ALL_PKGS[$idx]}"
+    num="$((idx + 1))"
+    if [ "$pkg" = "luci-app-quickfile" ] && [ "$QUICKFILE_TIMED_OUT" -eq 1 ]; then
+      FAIL_SRC="$((FAIL_SRC + 1))"
+      printf '%s\t%s\t%s\n' "$pkg" "依赖 quickfile 编译超时（Rust/LLVM）" "logs/quickfile.log" >> /staging/failed.tsv
+      log "[${num}/${TOTAL}] SKIP ${pkg}: quickfile already timed out."
+      continue
+    fi
+    log "[${num}/${TOTAL}] Compiling ${pkg}..."
+    log_file="/staging/logs/${pkg}.log"
+    pkg_limit="${PKG_TIMEOUT:-900}"
+    if [ "$pkg" = "quickfile" ]; then
+      pkg_limit="600"
+    fi
+    rc=0
+    timeout "$pkg_limit" make "package/feeds/kenzo/${pkg}/compile" -j"${BUILD_JOBS}" V=s > "$log_file" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then
+      rc=0
+      timeout "$pkg_limit" make "package/feeds/kenzo/${pkg}/compile" -j1 V=s >> "$log_file" 2>&1 || rc=$?
+    fi
+    if [ "$rc" -eq 0 ]; then
+      OK_SRC="$((OK_SRC + 1))"
+      rm -f "$log_file"
+    else
+      FAIL_SRC="$((FAIL_SRC + 1))"
+      if [ "$rc" -eq 124 ]; then
+        reason="编译超时 (>${pkg_limit}s)"
+        [ "$pkg" = "quickfile" ] && QUICKFILE_TIMED_OUT=1
+      else
+        reason="$(grep -iE 'error:|ERROR:|failed|No such file|not found|cannot find|incompatible' "$log_file" | tail -n1 | tr '\t\r\n' '   ' | cut -c1-140 || true)"
+        [ -n "$reason" ] || reason="退出码 ${rc}"
+      fi
+      printf '%s\t%s\t%s\n' "$pkg" "$reason" "logs/${pkg}.log" >> /staging/failed.tsv
+      log "  FAIL ${pkg}: ${reason}"
+    fi
+  done
+
+  log "Compilation loop finished: source_ok=${OK_SRC}, source_fail=${FAIL_SRC}"
 fi
 
-: > /staging/failed.tsv
-OK_SRC=0
-FAIL_SRC=0
-QUICKFILE_TIMED_OUT=0
+rm -rf /staging/.fresh
+mkdir -p /staging/.fresh
+find "${SDK_DIR}/bin/packages" -type f -name '*.apk' \( -path '*/kenzo/*' -o -path '*/small/*' \) -exec cp -f {} /staging/.fresh/ \; 2>/dev/null || true
 
-for idx in "${!ALL_PKGS[@]}"; do
-  pkg="${ALL_PKGS[$idx]}"
-  num="$((idx + 1))"
-  if [ "$pkg" = "luci-app-quickfile" ] && [ "$QUICKFILE_TIMED_OUT" -eq 1 ]; then
-    FAIL_SRC="$((FAIL_SRC + 1))"
-    printf '%s\t%s\t%s\n' "$pkg" "依赖 quickfile 编译超时（Rust/LLVM）" "logs/quickfile.log" >> /staging/failed.tsv
-    log "[${num}/${TOTAL}] SKIP ${pkg}: quickfile already timed out."
-    continue
-  fi
-  log "[${num}/${TOTAL}] Compiling ${pkg}..."
-  log_file="/staging/logs/${pkg}.log"
-  pkg_limit="${PKG_TIMEOUT:-900}"
-  if [ "$pkg" = "quickfile" ]; then
-    pkg_limit="600"
-  fi
-  rc=0
-  timeout "$pkg_limit" make "package/feeds/kenzo/${pkg}/compile" -j"${BUILD_JOBS}" V=s > "$log_file" 2>&1 || rc=$?
-  if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then
-    rc=0
-    timeout "$pkg_limit" make "package/feeds/kenzo/${pkg}/compile" -j1 V=s >> "$log_file" 2>&1 || rc=$?
-  fi
-  if [ "$rc" -eq 0 ]; then
-    OK_SRC="$((OK_SRC + 1))"
-    rm -f "$log_file"
-  else
-    FAIL_SRC="$((FAIL_SRC + 1))"
-    if [ "$rc" -eq 124 ]; then
-      reason="编译超时 (>${pkg_limit}s)"
-      [ "$pkg" = "quickfile" ] && QUICKFILE_TIMED_OUT=1
-    else
-      reason="$(grep -iE 'error:|ERROR:|failed|No such file|not found|cannot find|incompatible' "$log_file" | tail -n1 | tr '\t\r\n' '   ' | cut -c1-140 || true)"
-      [ -n "$reason" ] || reason="退出码 ${rc}"
-    fi
-    printf '%s\t%s\t%s\n' "$pkg" "$reason" "logs/${pkg}.log" >> /staging/failed.tsv
-    log "  FAIL ${pkg}: ${reason}"
-  fi
-done
+python3 - "$SDK_DIR" "${INCREMENTAL:-0}" <<'PYEOF'
+import re
+import shutil
+import sys
+from pathlib import Path
 
-log "Compilation loop finished: source_ok=${OK_SRC}, source_fail=${FAIL_SRC}"
+sdk_dir = Path(sys.argv[1])
+incremental = sys.argv[2] == "1"
+staging = Path("/staging")
+fresh_dir = staging / ".fresh"
+prev_dir = Path("/prev")
 
-find "${SDK_DIR}/bin/packages" -type f -name '*.apk' \( -path '*/kenzo/*' -o -path '*/small/*' \) -exec cp -f {} /staging/ \; 2>/dev/null || true
+
+def parse_apk_name(filename: str) -> str:
+    stem = filename[:-4] if filename.endswith(".apk") else filename
+    m = re.match(r"^(.+?)-(\d[0-9A-Za-z._~+-]*-r\d+[0-9A-Za-z._~+-]*)$", stem)
+    if m:
+        return m.group(1)
+    m2 = re.match(r"^(.+?)-(\d[0-9A-Za-z._~+-]*)$", stem)
+    if m2:
+        return m2.group(1)
+    return stem
+
+
+fresh_files = sorted(fresh_dir.glob("*.apk"))
+fresh_names = {parse_apk_name(p.name) for p in fresh_files}
+
+kept = 0
+replaced = 0
+dropped = 0
+
+if incremental and prev_dir.is_dir():
+    valid_names: set[str] = set()
+    for idx_name in ("kenzo.index", "small.index"):
+        idx_path = sdk_dir / "feeds" / idx_name
+        if idx_path.is_file():
+            for line in idx_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("Package:"):
+                    pkg = line.split(":", 1)[1].strip()
+                    if pkg:
+                        valid_names.add(pkg)
+
+    for prev_apk in sorted(prev_dir.glob("*.apk")):
+        name = parse_apk_name(prev_apk.name)
+        if name in fresh_names:
+            replaced += 1
+            continue
+        if valid_names and name not in valid_names:
+            dropped += 1
+            continue
+        shutil.copy2(prev_apk, staging / prev_apk.name)
+        kept += 1
+
+new_filenames = []
+for f in fresh_files:
+    shutil.copy2(f, staging / f.name)
+    new_filenames.append(f.name)
+
+(staging / ".new_apks").write_text(
+    ("\n".join(new_filenames) + "\n") if new_filenames else "", encoding="utf-8"
+)
+shutil.rmtree(fresh_dir, ignore_errors=True)
+print(
+    f"[merge] incremental={incremental} fresh={len(fresh_files)} kept={kept} replaced={replaced} dropped={dropped}"
+)
+PYEOF
 
 cd /staging
 shopt -s nullglob
@@ -204,7 +284,7 @@ log "Generating signed packages.adb for ${#APKS[@]} APK files..."
   --root "$SDK_DIR" \
   --keys-dir "$SDK_DIR" \
   --allow-untrusted \
-  --description "yanhopeless/openwrt-packages ${OPENWRT_RELEASE}/${OPENWRT_ARCH}" \
+  --description "${GITHUB_REPO:-yanhopeless/openwrt-packages} ${OPENWRT_RELEASE}/${OPENWRT_ARCH}" \
   --sign "${SDK_DIR}/private-key.pem" \
   --output packages.adb \
   "${APKS[@]}"

@@ -56,6 +56,10 @@ def main() -> None:
     ap.add_argument("--built-at", required=True)
     ap.add_argument("--duration-sec", type=int, default=0)
     ap.add_argument("--failed-tsv", default="")
+    ap.add_argument("--build-mode", default="full")
+    ap.add_argument("--prev-manifest", default="")
+    ap.add_argument("--rebuilt-pkgs", default="")
+    ap.add_argument("--removed-pkgs", default="")
     args = ap.parse_args()
 
     staging = Path(args.staging)
@@ -79,7 +83,7 @@ def main() -> None:
             pkg["i18n_name"] = match["name"]
             pkg["i18n_filename"] = match["filename"]
 
-    failed = []
+    new_failed: dict[str, dict] = {}
     if args.failed_tsv and Path(args.failed_tsv).is_file():
         for raw in Path(args.failed_tsv).read_text(encoding="utf-8", errors="replace").splitlines():
             if not raw.strip():
@@ -88,7 +92,24 @@ def main() -> None:
             src = parts[0]
             reason = parts[1] if len(parts) > 1 else "编译失败"
             log_rel = parts[2] if len(parts) > 2 else ""
-            failed.append({"source": src, "reason": reason, "log": log_rel})
+            new_failed[src] = {"source": src, "reason": reason, "log": log_rel}
+
+    rebuilt_set = set(args.rebuilt_pkgs.split())
+    removed_set = set(args.removed_pkgs.split())
+
+    merged_failed: dict[str, dict] = {}
+    if args.build_mode == "incremental" and args.prev_manifest and Path(args.prev_manifest).is_file():
+        try:
+            prev_data = json.loads(Path(args.prev_manifest).read_text(encoding="utf-8"))
+            for item in prev_data.get("failed", []):
+                src = item.get("source", "")
+                if src and src not in rebuilt_set and src not in removed_set:
+                    merged_failed[src] = item
+        except Exception:
+            pass
+
+    merged_failed.update(new_failed)
+    failed = [merged_failed[k] for k in sorted(merged_failed)]
 
     mins, secs = divmod(max(0, args.duration_sec), 60)
     hours, mins = divmod(mins, 60)
@@ -109,6 +130,8 @@ def main() -> None:
         "kenzo_commit": args.kenzo_commit[:12],
         "small_commit": args.small_commit[:12],
         "golang_commit": args.golang_commit[:12],
+        "build_mode": args.build_mode,
+        "rebuilt_sources": sorted(rebuilt_set),
         "built_at": args.built_at,
         "duration_sec": args.duration_sec,
         "duration_human": duration_human,

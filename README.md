@@ -4,7 +4,7 @@
 
 - **下载网页（35 架构切换）**：<https://yanhopeless.github.io/openwrt-packages/>
 - **分架构 Releases**：<https://github.com/yanhopeless/openwrt-packages/releases>
-- **自动编译计划**：每周三、周日北京时间 `01:00`（上游无变更自动跳过；支持 `workflow_dispatch` 按 `all / popular / custom` 手动触发）
+- **自动编译计划**：每周三、周日北京时间 `01:00`（首次全量，后续基于 `git diff` **仅增量编译变动包**并合并重新签名；上游无包目录变动 5 秒跳过；低并发 `max-parallel: 5`；支持 `workflow_dispatch` 按 `all / popular / custom` 与 `auto / full / incremental` 手动触发）
 
 ## OpenWrt 接入方式
 

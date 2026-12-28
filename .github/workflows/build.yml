@@ -25,6 +25,20 @@ on:
         required: false
         default: ""
         type: string
+      build_mode:
+        description: "auto (git-diff incremental when possible) / full / incremental"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - full
+          - incremental
+      only_pkgs:
+        description: "Space-separated kenzo package dirs for manual incremental rebuild (e.g. luci-app-lucky lucky)"
+        required: false
+        default: ""
+        type: string
       force_rebuild:
         description: "Force rebuild even if upstream commits are unchanged"
         required: false
@@ -36,6 +50,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
+  actions: write
   contents: write
   pages: write
   id-token: write
@@ -49,52 +64,222 @@ env:
 
 jobs:
   check:
-    name: Check upstream & matrix
+    name: Check upstream & diff
     runs-on: ubuntu-24.04
     outputs:
       should_build: ${{ steps.meta.outputs.should_build }}
+      build_mode: ${{ steps.meta.outputs.build_mode }}
+      changed_pkgs: ${{ steps.meta.outputs.changed_pkgs }}
+      removed_pkgs: ${{ steps.meta.outputs.removed_pkgs }}
       openwrt_release: ${{ steps.meta.outputs.openwrt_release }}
       openwrt_series: ${{ steps.meta.outputs.openwrt_series }}
       kenzo_commit: ${{ steps.meta.outputs.kenzo_commit }}
       small_commit: ${{ steps.meta.outputs.small_commit }}
       golang_commit: ${{ steps.meta.outputs.golang_commit }}
+      pages_base: ${{ steps.meta.outputs.pages_base }}
       matrix: ${{ steps.meta.outputs.matrix }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Query upstream revisions & generate 35-arch matrix
+      - name: Query upstream revisions, git-diff packages & generate matrix
         id: meta
         env:
+          GH_TOKEN: ${{ github.token }}
           INPUT_RELEASE: ${{ inputs.openwrt_release }}
           INPUT_SCOPE: ${{ inputs.scope }}
           INPUT_CUSTOM: ${{ inputs.custom_arches }}
+          INPUT_BUILD_MODE: ${{ inputs.build_mode }}
+          INPUT_ONLY_PKGS: ${{ inputs.only_pkgs }}
           INPUT_FORCE: ${{ inputs.force_rebuild }}
           EVENT_NAME: ${{ github.event_name }}
-          PAGES_CATALOG_URL: "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/catalog.json"
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
         run: |
           set -euo pipefail
           RELEASE="${INPUT_RELEASE:-$DEFAULT_OPENWRT_RELEASE}"
           SERIES="$(echo "$RELEASE" | cut -d. -f1,2)"
           SCOPE="${INPUT_SCOPE:-all}"
+          REQ_MODE="${INPUT_BUILD_MODE:-auto}"
+
+          if [ -f CNAME ] && [ -s CNAME ]; then
+            CUSTOM_DOMAIN="$(tr -d ' \r\n' < CNAME)"
+            PAGES_BASE="https://${CUSTOM_DOMAIN}"
+          else
+            PAGES_BASE="https://${REPO_OWNER}.github.io/${REPO_NAME}"
+          fi
+          PAGES_CATALOG_URL="${PAGES_BASE}/catalog.json"
 
           KENZO_REV="$(git ls-remote "$KENZO_REPO" HEAD | awk '{print $1}')"
           SMALL_REV="$(git ls-remote "$SMALL_REPO" HEAD | awk '{print $1}')"
           GOLANG_REV="$(git ls-remote "$GOLANG_REPO" "refs/heads/${GOLANG_BRANCH}" | awk '{print $1}')"
 
-          SHOULD_BUILD="true"
-          if [ "$EVENT_NAME" = "schedule" ] && [ "${INPUT_FORCE:-false}" != "true" ]; then
-            if LIVE_JSON="$(curl -fsSL --max-time 15 "$PAGES_CATALOG_URL" 2>/dev/null)"; then
-              LIVE_SIG="$(echo "$LIVE_JSON" | jq -r '[.openwrt_release, .kenzo_commit, .small_commit, .golang_commit] | join("|")')"
-              CUR_SIG="${RELEASE}|${KENZO_REV:0:12}|${SMALL_REV:0:12}|${GOLANG_REV:0:12}"
-              echo "Live sig: ${LIVE_SIG}"
-              echo "Cur  sig: ${CUR_SIG}"
-              if [ "$LIVE_SIG" = "$CUR_SIG" ]; then
-                echo "Upstream unchanged; skipping scheduled build."
-                SHOULD_BUILD="false"
-              fi
-            fi
+          LIVE_JSON=""
+          if LIVE_JSON="$(curl -fsSL --max-time 15 "$PAGES_CATALOG_URL" 2>/dev/null)"; then
+            echo "Loaded live catalog.json from ${PAGES_CATALOG_URL}"
+          else
+            LIVE_JSON=""
+            echo "No live catalog.json found yet; will perform initial full build."
           fi
+
+          export LIVE_JSON
+          DECISION_JSON="$(python3 - "$RELEASE" "$KENZO_REV" "$GOLANG_REV" "$REQ_MODE" "$INPUT_ONLY_PKGS" "${INPUT_FORCE:-false}" "$EVENT_NAME" <<'PYEOF'
+          import json, os, subprocess, sys
+
+          release, kenzo_rev, golang_rev, req_mode, only_pkgs, force_raw, event_name = sys.argv[1:8]
+          force = force_raw.lower() == "true"
+          live_raw = os.environ.get("LIVE_JSON", "")
+          live = {}
+          if live_raw.strip():
+              try:
+                  live = json.loads(live_raw)
+              except Exception:
+                  live = {}
+
+          def gh_json(endpoint):
+              res = subprocess.run(["gh", "api", endpoint], capture_output=True, text=True)
+              if res.returncode != 0:
+                  return None
+              return json.loads(res.stdout)
+
+          # Explicit manual incremental with package list
+          if only_pkgs.strip():
+              print(json.dumps({
+                  "should_build": "true",
+                  "build_mode": "incremental",
+                  "changed_pkgs": " ".join(only_pkgs.split()),
+                  "removed_pkgs": "",
+                  "reason": "manual only_pkgs specified",
+              }))
+              raise SystemExit(0)
+
+          if req_mode == "full":
+              print(json.dumps({
+                  "should_build": "true",
+                  "build_mode": "full",
+                  "changed_pkgs": "",
+                  "removed_pkgs": "",
+                  "reason": "manual full build requested",
+              }))
+              raise SystemExit(0)
+
+          live_release = live.get("openwrt_release", "")
+          live_kenzo = live.get("kenzo_commit", "")
+          live_golang = live.get("golang_commit", "")
+
+          # No previous catalog, or OpenWrt/Golang upgraded -> full build
+          if not live_kenzo or live_release != release or live_golang != golang_rev[:12]:
+              print(json.dumps({
+                  "should_build": "true",
+                  "build_mode": "full",
+                  "changed_pkgs": "",
+                  "removed_pkgs": "",
+                  "reason": f"base changed (live={live_release}/{live_golang} -> cur={release}/{golang_rev[:12]})",
+              }))
+              raise SystemExit(0)
+
+          # Upstream openwrt-packages commit unchanged
+          if live_kenzo == kenzo_rev[:12]:
+              if event_name == "schedule" and not force:
+                  print(json.dumps({
+                      "should_build": "false",
+                      "build_mode": "incremental",
+                      "changed_pkgs": "",
+                      "removed_pkgs": "",
+                      "reason": "upstream openwrt-packages unchanged",
+                  }))
+              else:
+                  print(json.dumps({
+                      "should_build": "true",
+                      "build_mode": "full",
+                      "changed_pkgs": "",
+                      "removed_pkgs": "",
+                      "reason": "forced rebuild with unchanged upstream",
+                  }))
+              raise SystemExit(0)
+
+          # Compute exact changed/removed package directories between live_kenzo and kenzo_rev
+          cmp_data = gh_json(f"repos/kenzok8/openwrt-packages/compare/{live_kenzo}...{kenzo_rev}")
+          tree_data = gh_json(f"repos/kenzok8/openwrt-packages/git/trees/{kenzo_rev}?recursive=1")
+
+          if not cmp_data or not tree_data or len(cmp_data.get("files", [])) >= 295:
+              print(json.dumps({
+                  "should_build": "true",
+                  "build_mode": "full",
+                  "changed_pkgs": "",
+                  "removed_pkgs": "",
+                  "reason": "compare unavailable or too large; falling back to full build",
+              }))
+              raise SystemExit(0)
+
+          # Top-level dirs that currently contain a Makefile
+          valid_pkg_dirs = set()
+          for entry in tree_data.get("tree", []):
+              parts = entry.get("path", "").split("/")
+              if len(parts) == 2 and parts[1] == "Makefile" and not parts[0].startswith("."):
+                  valid_pkg_dirs.add(parts[0])
+
+          touched_dirs = {}
+          for f in cmp_data.get("files", []):
+              path = f.get("filename", "")
+              if "/" not in path:
+                  continue
+              top = path.split("/", 1)[0]
+              if top.startswith("."):
+                  continue
+              touched_dirs.setdefault(top, set()).add(f.get("status", "modified"))
+
+          changed = sorted(d for d in touched_dirs if d in valid_pkg_dirs)
+          removed = sorted(d for d, statuses in touched_dirs.items() if d not in valid_pkg_dirs and statuses == {"removed"})
+
+          if not changed and not removed:
+              if event_name == "schedule" and not force:
+                  print(json.dumps({
+                      "should_build": "false",
+                      "build_mode": "incremental",
+                      "changed_pkgs": "",
+                      "removed_pkgs": "",
+                      "reason": "only non-package files changed (e.g. index.html / README)",
+                  }))
+              else:
+                  print(json.dumps({
+                      "should_build": "true",
+                      "build_mode": "full",
+                      "changed_pkgs": "",
+                      "removed_pkgs": "",
+                      "reason": "forced rebuild; no package dirs changed",
+                  }))
+              raise SystemExit(0)
+
+          if len(changed) > 20 and req_mode != "incremental":
+              print(json.dumps({
+                  "should_build": "true",
+                  "build_mode": "full",
+                  "changed_pkgs": "",
+                  "removed_pkgs": "",
+                  "reason": f"{len(changed)} package dirs changed (>20); doing full rebuild",
+              }))
+              raise SystemExit(0)
+
+          print(json.dumps({
+              "should_build": "true",
+              "build_mode": "incremental",
+              "changed_pkgs": " ".join(changed),
+              "removed_pkgs": " ".join(removed),
+              "reason": f"incremental diff: changed={len(changed)}, removed={len(removed)}",
+          }))
+          PYEOF
+          )"
+
+          SHOULD_BUILD="$(echo "$DECISION_JSON" | jq -r '.should_build')"
+          BUILD_MODE="$(echo "$DECISION_JSON" | jq -r '.build_mode')"
+          CHANGED_PKGS="$(echo "$DECISION_JSON" | jq -r '.changed_pkgs')"
+          REMOVED_PKGS="$(echo "$DECISION_JSON" | jq -r '.removed_pkgs')"
+          REASON="$(echo "$DECISION_JSON" | jq -r '.reason')"
+
+          echo "Decision: should_build=${SHOULD_BUILD} mode=${BUILD_MODE} (${REASON})"
+          [ -n "$CHANGED_PKGS" ] && echo "Changed packages: ${CHANGED_PKGS}"
+          [ -n "$REMOVED_PKGS" ] && echo "Removed packages: ${REMOVED_PKGS}"
 
           MATRIX="$(python3 - "$SCOPE" "$INPUT_CUSTOM" <<'PYEOF'
           import json, sys
@@ -122,11 +307,15 @@ jobs:
           echo "Selected architectures: $(echo "$MATRIX" | jq '.include | length')"
           {
             echo "should_build=${SHOULD_BUILD}"
+            echo "build_mode=${BUILD_MODE}"
+            echo "changed_pkgs=${CHANGED_PKGS}"
+            echo "removed_pkgs=${REMOVED_PKGS}"
             echo "openwrt_release=${RELEASE}"
             echo "openwrt_series=${SERIES}"
             echo "kenzo_commit=${KENZO_REV}"
             echo "small_commit=${SMALL_REV}"
             echo "golang_commit=${GOLANG_REV}"
+            echo "pages_base=${PAGES_BASE}"
             echo "matrix=${MATRIX}"
           } >> "$GITHUB_OUTPUT"
 
@@ -138,7 +327,7 @@ jobs:
     timeout-minutes: 330
     strategy:
       fail-fast: false
-      max-parallel: 15
+      max-parallel: 5
       matrix: ${{ fromJson(needs.check.outputs.matrix) }}
     steps:
       - name: Checkout repository
@@ -154,6 +343,40 @@ jobs:
             /opt/hostedtoolcache/CodeQL \
             /usr/share/swift
           df -h /
+
+      - name: Prepare incremental base from existing Release
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_MODE: ${{ needs.check.outputs.build_mode }}
+          OPENWRT_SERIES: ${{ needs.check.outputs.openwrt_series }}
+          OPENWRT_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          TAG="${OPENWRT_SERIES}-${OPENWRT_ARCH}"
+          mkdir -p "prev/${OPENWRT_ARCH}"
+          EFFECTIVE_MODE="$BUILD_MODE"
+
+          if [ "$BUILD_MODE" = "incremental" ]; then
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              if gh release download "$TAG" -p '*.apk' -p 'manifest.json' -D "prev/${OPENWRT_ARCH}" --clobber; then
+                PREV_COUNT="$(find "prev/${OPENWRT_ARCH}" -maxdepth 1 -name '*.apk' | wc -l)"
+                if [ "$PREV_COUNT" -gt 0 ]; then
+                  echo "Downloaded ${PREV_COUNT} existing .apk files from ${TAG} for incremental merge."
+                else
+                  echo "Existing release ${TAG} has 0 .apk files; upgrading this arch to full build."
+                  EFFECTIVE_MODE="full"
+                fi
+              else
+                echo "Failed to download previous assets from ${TAG}; upgrading this arch to full build."
+                EFFECTIVE_MODE="full"
+              fi
+            else
+              echo "No existing release ${TAG} yet; performing initial full build for ${OPENWRT_ARCH}."
+              EFFECTIVE_MODE="full"
+            fi
+          fi
+          echo "effective_mode=${EFFECTIVE_MODE}" >> "$GITHUB_OUTPUT"
 
       - name: Build Debian 12 OpenWrt SDK image
         run: docker build -t openwrt-sdk-builder:bookworm .
@@ -194,8 +417,11 @@ jobs:
           fi
           sudo chown -R 1001:1001 .run-keys
 
-      - name: Compile all packages in Debian 12 SDK container
+      - name: Compile packages in Debian 12 SDK container (${{ steps.base.outputs.effective_mode }})
         env:
+          EFFECTIVE_MODE: ${{ steps.base.outputs.effective_mode }}
+          CHANGED_PKGS: ${{ needs.check.outputs.changed_pkgs }}
+          REMOVED_PKGS: ${{ needs.check.outputs.removed_pkgs }}
           OPENWRT_RELEASE: ${{ needs.check.outputs.openwrt_release }}
           OPENWRT_SERIES: ${{ needs.check.outputs.openwrt_series }}
           OPENWRT_TARGET: ${{ matrix.target }}
@@ -210,8 +436,15 @@ jobs:
         run: |
           set -euo pipefail
           START_TS="$(date +%s)"
-          mkdir -p work dl-cache "out/${OPENWRT_ARCH}/logs"
+          mkdir -p work dl-cache "prev/${OPENWRT_ARCH}" "out/${OPENWRT_ARCH}/logs"
           sudo chown -R 1001:1001 work dl-cache "out/${OPENWRT_ARCH}"
+
+          INCREMENTAL_FLAG="0"
+          ONLY_ARG=""
+          if [ "$EFFECTIVE_MODE" = "incremental" ]; then
+            INCREMENTAL_FLAG="1"
+            ONLY_ARG="$CHANGED_PKGS"
+          fi
 
           docker run --rm \
             --cpus=4 \
@@ -223,6 +456,10 @@ jobs:
             -e SMALL_REPO="$SMALL_REPO" \
             -e GOLANG_REPO="$GOLANG_REPO" \
             -e GOLANG_BRANCH="$GOLANG_BRANCH" \
+            -e GITHUB_REPO="$GITHUB_REPO" \
+            -e INCREMENTAL="$INCREMENTAL_FLAG" \
+            -e ONLY_PKGS="$ONLY_ARG" \
+            -e REMOVED_PKGS="$REMOVED_PKGS" \
             -e BUILD_JOBS="4" \
             -e PKG_TIMEOUT="900" \
             -e SDK_FILE="$SDK_FILE" \
@@ -230,6 +467,7 @@ jobs:
             -v "${PWD}/cache/sdk:/sdk-cache:ro" \
             -v "${PWD}/dl-cache:/dl-cache" \
             -v "${PWD}/.run-keys:/keys:ro" \
+            -v "${PWD}/prev/${OPENWRT_ARCH}:/prev:ro" \
             -v "${PWD}/out/${OPENWRT_ARCH}:/staging" \
             -v "${PWD}/scripts:/scripts:ro" \
             openwrt-sdk-builder:bookworm \
@@ -256,10 +494,14 @@ jobs:
             --golang-commit "$GOLANG_COMMIT" \
             --built-at "$BUILT_AT" \
             --duration-sec "$DURATION" \
-            --failed-tsv "out/${OPENWRT_ARCH}/failed.tsv"
+            --failed-tsv "out/${OPENWRT_ARCH}/failed.tsv" \
+            --build-mode "$EFFECTIVE_MODE" \
+            --prev-manifest "prev/${OPENWRT_ARCH}/manifest.json" \
+            --rebuilt-pkgs "$ONLY_ARG" \
+            --removed-pkgs "$REMOVED_PKGS"
 
           rm -f "out/${OPENWRT_ARCH}/failed.tsv"
-          rm -rf work .run-keys
+          rm -rf work .run-keys "prev/${OPENWRT_ARCH}"
 
           # Prepare tiny metadata-only bundle for GitHub Pages publish job
           mkdir -p "meta/${OPENWRT_ARCH}"
@@ -269,6 +511,7 @@ jobs:
       - name: Publish rolling GitHub Release (${{ needs.check.outputs.openwrt_series }}-${{ matrix.arch }})
         env:
           GH_TOKEN: ${{ github.token }}
+          EFFECTIVE_MODE: ${{ steps.base.outputs.effective_mode }}
           OPENWRT_RELEASE: ${{ needs.check.outputs.openwrt_release }}
           OPENWRT_SERIES: ${{ needs.check.outputs.openwrt_series }}
           OPENWRT_TARGET: ${{ matrix.target }}
@@ -283,10 +526,9 @@ jobs:
           FAIL_COUNT="$(jq -r '.failed_count' "${OUT_DIR}/manifest.json")"
           BUILT_AT="$(jq -r '.built_at' "${OUT_DIR}/manifest.json")"
 
-          NOTES="OpenWrt ${OPENWRT_RELEASE} (${OPENWRT_TARGET}/${OPENWRT_SUBTARGET}, \`${OPENWRT_ARCH}\`) · ${PKG_COUNT} packages (${FAIL_COUNT} failed) · kenzo \`${KENZO_COMMIT:0:12}\` · ${BUILT_AT}"
+          NOTES="OpenWrt ${OPENWRT_RELEASE} (${OPENWRT_TARGET}/${OPENWRT_SUBTARGET}, \`${OPENWRT_ARCH}\`) · ${PKG_COUNT} packages (${FAIL_COUNT} failed) · mode \`${EFFECTIVE_MODE}\` · kenzo \`${KENZO_COMMIT:0:12}\` · ${BUILT_AT}"
 
-          # Small jitter to avoid parallel release API bursts
-          sleep $((RANDOM % 8))
+          sleep $((RANDOM % 6))
 
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" \
@@ -299,14 +541,18 @@ jobs:
               --notes "$NOTES"
           fi
 
-          # Upload all .apk files first, then upload packages.adb & metadata last for clean rollover
-          shopt -s nullglob
-          APKS=( "${OUT_DIR}"/*.apk )
-          shopt -u nullglob
+          # Upload only newly compiled .apk files (all .apk in full mode, changed .apk only in incremental mode)
+          UPLOAD_APKS=()
+          if [ -f "${OUT_DIR}/.new_apks" ]; then
+            while IFS= read -r fn; do
+              [ -n "$fn" ] && [ -f "${OUT_DIR}/${fn}" ] && UPLOAD_APKS+=( "${OUT_DIR}/${fn}" )
+            done < "${OUT_DIR}/.new_apks"
+          fi
 
-          if [ "${#APKS[@]}" -gt 0 ]; then
+          echo "Uploading ${#UPLOAD_APKS[@]} new/updated .apk file(s) to ${TAG}..."
+          if [ "${#UPLOAD_APKS[@]}" -gt 0 ]; then
             for attempt in 1 2 3; do
-              if gh release upload "$TAG" "${APKS[@]}" --clobber; then
+              if gh release upload "$TAG" "${UPLOAD_APKS[@]}" --clobber; then
                 break
               fi
               echo "Retry upload APKs (attempt ${attempt})..."
@@ -354,10 +600,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download existing Pages metadata (preserve untouched arches on partial runs)
+      - name: Download existing Pages metadata (preserve untouched arches & logs)
         env:
           OPENWRT_SERIES: ${{ needs.check.outputs.openwrt_series }}
-          PAGES_BASE: "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}"
+          PAGES_BASE: ${{ needs.check.outputs.pages_base }}
         run: |
           set -euo pipefail
           rm -rf _site
@@ -366,8 +612,16 @@ jobs:
             echo "$LIVE_CAT" | jq -r '.arches[]?.arch' | while IFS= read -r a; do
               [ -n "$a" ] || continue
               mkdir -p "_site/${OPENWRT_SERIES}/${a}/logs"
-              curl -fsSL --max-time 15 -o "_site/${OPENWRT_SERIES}/${a}/manifest.json" "${PAGES_BASE}/${OPENWRT_SERIES}/${a}/manifest.json" || rm -rf "_site/${OPENWRT_SERIES}/${a}"
-              curl -fsSL --max-time 15 -o "_site/${OPENWRT_SERIES}/${a}/sha256sums" "${PAGES_BASE}/${OPENWRT_SERIES}/${a}/sha256sums" || true
+              if curl -fsSL --max-time 15 -o "_site/${OPENWRT_SERIES}/${a}/manifest.json" "${PAGES_BASE}/${OPENWRT_SERIES}/${a}/manifest.json"; then
+                curl -fsSL --max-time 15 -o "_site/${OPENWRT_SERIES}/${a}/sha256sums" "${PAGES_BASE}/${OPENWRT_SERIES}/${a}/sha256sums" || true
+                jq -r '.failed[]?.log // empty' "_site/${OPENWRT_SERIES}/${a}/manifest.json" | while IFS= read -r log_rel; do
+                  [ -n "$log_rel" ] || continue
+                  mkdir -p "_site/${OPENWRT_SERIES}/${a}/$(dirname "$log_rel")"
+                  curl -fsSL --max-time 15 -o "_site/${OPENWRT_SERIES}/${a}/${log_rel}" "${PAGES_BASE}/${OPENWRT_SERIES}/${a}/${log_rel}" || true
+                done
+              else
+                rm -rf "_site/${OPENWRT_SERIES}/${a}"
+              fi
             done
           fi
 
@@ -389,13 +643,30 @@ jobs:
           touch _site/.nojekyll
           cp -f web/index.html web/style.css web/app.js web/favicon.svg _site/
           cp -f keys/public-key.pem _site/public-key.pem
+          if [ -f CNAME ] && [ -s CNAME ]; then
+            cp -f CNAME _site/CNAME
+          fi
 
           for d in downloaded/meta-*; do
             [ -d "$d" ] || continue
             arch="${d##*/meta-}"
             [ -s "${d}/manifest.json" ] || continue
-            rm -rf "_site/${OPENWRT_SERIES}/${arch}"
-            mv "$d" "_site/${OPENWRT_SERIES}/${arch}"
+            dest="_site/${OPENWRT_SERIES}/${arch}"
+            mkdir -p "${dest}/logs"
+            # Preserve existing failure logs still referenced by incremental manifest
+            cp -f "${d}/manifest.json" "${d}/sha256sums" "${dest}/"
+            if [ -d "${d}/logs" ]; then
+              cp -af "${d}/logs/." "${dest}/logs/"
+            fi
+            # Drop stale logs no longer referenced in manifest.json
+            VALID_LOGS="$(jq -r '.failed[]?.log // empty' "${dest}/manifest.json")"
+            for lf in "${dest}"/logs/*.log; do
+              [ -f "$lf" ] || continue
+              rel="logs/$(basename "$lf")"
+              if ! echo "$VALID_LOGS" | grep -Fxq "$rel"; then
+                rm -f "$lf"
+              fi
+            done
           done
 
           ARCH_COUNT="$(find "_site/${OPENWRT_SERIES}" -maxdepth 2 -name manifest.json | wc -l)"
@@ -429,3 +700,36 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+      - name: Prune old workflow runs (retain 7 days, keep latest 5)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPO: ${{ github.repository }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, subprocess
+          from datetime import datetime, timedelta, timezone
+
+          repo = os.environ["GITHUB_REPO"]
+          cur_id = int(os.environ["CURRENT_RUN_ID"])
+          cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+
+          res = subprocess.run(
+              ["gh", "api", f"repos/{repo}/actions/workflows/build.yml/runs?per_page=100"],
+              capture_output=True, text=True
+          )
+          if res.returncode != 0:
+              raise SystemExit(0)
+
+          runs = json.loads(res.stdout).get("workflow_runs", [])
+          completed = [r for r in runs if r.get("status") == "completed" and r["id"] != cur_id]
+          deleted = 0
+          for r in completed[5:]:
+              created = datetime.fromisoformat(r["created_at"].replace("Z", "+00:00"))
+              if created < cutoff:
+                  subprocess.run(["gh", "api", "-X", "DELETE", f"repos/{repo}/actions/runs/{r['id']}"], check=False)
+                  deleted += 1
+          print(f"Pruned {deleted} old workflow runs.")
+          PYEOF
