@@ -779,8 +779,8 @@
     document.getElementById("setup-cmd").textContent =
       'KEY="' + keyUrl + '"\n' +
       'FEED="' + feedUrl + '"\n' +
-      'wget -O /etc/apk/keys/kenzo-oss.pem "$KEY"\n' +
-      'echo "$FEED" > /etc/apk/repositories.d/kenzo.list\n' +
+      'wget -O /etc/apk/keys/openwrt-packages.pem "$KEY"\n' +
+      'echo "$FEED" > /etc/apk/repositories.d/openwrt-packages.list\n' +
       "apk update";
 
     document.getElementById("feed-arch-label").textContent = archLabel || "";

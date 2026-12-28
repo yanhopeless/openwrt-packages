@@ -107,10 +107,10 @@
       </div>
       <div class="feed-drawer-foot">
         <p class="section-note">
-          支持 LuCI 网页「软件包」直接安装，或执行 <code>apk add luci-app-lucky</code>；如需严格隔离官方同名包，在 URL 前加 <code>@kenzo</code> 与空格。
+          公钥由本仓库独立生成，用于校验 <code>packages.adb</code> 签名。接入后可在 LuCI「软件包」直接安装，或执行 <code>apk add luci-app-lucky</code>。
         </p>
         <div class="feed-files" aria-label="签名与校验文件">
-          <a class="file-link" href="public-key.pem" download="kenzo-oss.pem">ECDSA 公钥</a>
+          <a class="file-link" href="public-key.pem" download="openwrt-packages.pem">ECDSA 公钥</a>
           <a class="file-link" id="feed-index-link" href="public-key.pem" download="packages.adb">packages.adb</a>
           <a class="file-link" id="feed-sha-link" href="public-key.pem" target="_blank" rel="noopener">sha256sums</a>
         </div>
@@ -191,7 +191,7 @@
       <div class="footer-links">
         <a href="https://github.com/kenzok8/openwrt-packages" target="_blank" rel="noopener">kenzok8/openwrt-packages</a>
         <span class="footer-sep" aria-hidden="true">·</span>
-        <a href="public-key.pem" download="kenzo-oss.pem">ECDSA 公钥</a>
+        <a href="public-key.pem" download="openwrt-packages.pem">ECDSA 公钥</a>
         <span class="footer-sep" aria-hidden="true">·</span>
         <a id="footer-sha-link" href="public-key.pem" target="_blank" rel="noopener">校验文件</a>
       </div>
