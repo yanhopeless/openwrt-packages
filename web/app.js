@@ -778,16 +778,19 @@
 
   function updateFeedSnippet(metaPath, downloadBase, archLabel) {
     const rootUrl = siteRootUrl();
+    const series = (state.catalog && state.catalog.openwrt_series) || "25.12";
     const feedUrl = downloadBase + "/packages.adb";
     const keyUrl = rootUrl + "/public-key.pem";
+    const feedBase = downloadBase.replace(/\/[^/]+$/, "");
     document.getElementById("setup-cmd").textContent =
+      'ARCH="$(. /etc/openwrt_release && echo "$DISTRIB_ARCH")"\n' +
       'KEY="' + keyUrl + '"\n' +
-      'FEED="' + feedUrl + '"\n' +
+      'FEED="' + feedBase + '/' + series + '-${ARCH}/packages.adb"\n' +
       'wget -O /etc/apk/keys/openwrt-packages.pem "$KEY"\n' +
       'echo "$FEED" > /etc/apk/repositories.d/openwrt-packages.list\n' +
       "apk update";
 
-    document.getElementById("feed-arch-label").textContent = archLabel || "";
+    document.getElementById("feed-arch-label").textContent = archLabel ? "自动匹配本机架构（当前预览 " + archLabel + "）" : "自动匹配本机架构";
 
     const idxLink = document.getElementById("feed-index-link");
     idxLink.href = feedUrl;
@@ -1058,7 +1061,7 @@
   });
 
   document.getElementById("copy-print-arch").addEventListener("click", (e) => {
-    copyText("apk --print-arch", e.currentTarget, "复制", "已复制查询架构命令");
+    copyText("grep DISTRIB_ARCH /etc/openwrt_release", e.currentTarget, "复制", "已复制查询架构命令");
   });
 
   /* Search & keyboard shortcuts */

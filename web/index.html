@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>OpenWrt APK</title>
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
-  <link rel="stylesheet" href="style.css?v=4">
+  <link rel="stylesheet" href="style.css?v=5">
 </head>
 <body>
   <a class="skip-link" href="#main-content">跳到正文</a>
@@ -66,7 +66,7 @@
                   spellcheck="false"
                 >
                 <div class="arch-hint">
-                  <span>路由器查询架构：<code>apk --print-arch</code></span>
+                  <span>查本机架构：<code>grep DISTRIB_ARCH /etc/openwrt_release</code></span>
                   <button type="button" class="arch-hint-copy" id="copy-print-arch">复制</button>
                 </div>
                 <div class="arch-quick hidden" id="arch-quick" aria-label="常用架构"></div>
@@ -204,6 +204,6 @@
 
   <div class="sr-only" id="sr-announce" aria-live="polite" aria-atomic="true"></div>
 
-  <script src="app.js?v=4"></script>
+  <script src="app.js?v=5"></script>
 </body>
 </html>
