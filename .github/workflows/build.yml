@@ -1,0 +1,323 @@
+name: Build OpenWrt APK Packages
+
+on:
+  schedule:
+    # Wednesday & Sunday 01:00 CST (Tuesday & Saturday 17:00 UTC)
+    - cron: "0 17 * * 2,6"
+  workflow_dispatch:
+    inputs:
+      openwrt_release:
+        description: "OpenWrt release version (e.g. 25.12.7)"
+        required: true
+        default: "25.12.7"
+        type: string
+      arches:
+        description: "Architectures to build"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - aarch64_cortex-a53
+          - x86_64
+          - aarch64_generic
+      force_rebuild:
+        description: "Force rebuild even if upstream commits are unchanged"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: openwrt-packages-build
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+env:
+  DEFAULT_OPENWRT_RELEASE: "25.12.7"
+  KENZO_REPO: "https://github.com/kenzok8/openwrt-packages"
+  SMALL_REPO: "https://github.com/kenzok8/small"
+  GOLANG_REPO: "https://github.com/kenzok8/golang"
+  GOLANG_BRANCH: "1.27"
+
+jobs:
+  check:
+    name: Check upstream & matrix
+    runs-on: ubuntu-24.04
+    outputs:
+      should_build: ${{ steps.meta.outputs.should_build }}
+      openwrt_release: ${{ steps.meta.outputs.openwrt_release }}
+      openwrt_series: ${{ steps.meta.outputs.openwrt_series }}
+      kenzo_commit: ${{ steps.meta.outputs.kenzo_commit }}
+      small_commit: ${{ steps.meta.outputs.small_commit }}
+      golang_commit: ${{ steps.meta.outputs.golang_commit }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+    steps:
+      - name: Query upstream revisions & compare live catalog
+        id: meta
+        env:
+          INPUT_RELEASE: ${{ inputs.openwrt_release }}
+          INPUT_ARCHES: ${{ inputs.arches }}
+          INPUT_FORCE: ${{ inputs.force_rebuild }}
+          EVENT_NAME: ${{ github.event_name }}
+          PAGES_CATALOG_URL: "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/catalog.json"
+        run: |
+          set -euo pipefail
+          RELEASE="${INPUT_RELEASE:-$DEFAULT_OPENWRT_RELEASE}"
+          SERIES="$(echo "$RELEASE" | cut -d. -f1,2)"
+          ARCHES="${INPUT_ARCHES:-all}"
+
+          KENZO_REV="$(git ls-remote "$KENZO_REPO" HEAD | awk '{print $1}')"
+          SMALL_REV="$(git ls-remote "$SMALL_REPO" HEAD | awk '{print $1}')"
+          GOLANG_REV="$(git ls-remote "$GOLANG_REPO" "refs/heads/${GOLANG_BRANCH}" | awk '{print $1}')"
+
+          SHOULD_BUILD="true"
+          if [ "$EVENT_NAME" = "schedule" ] && [ "${INPUT_FORCE:-false}" != "true" ]; then
+            if LIVE_JSON="$(curl -fsSL --max-time 15 "$PAGES_CATALOG_URL" 2>/dev/null)"; then
+              LIVE_SIG="$(echo "$LIVE_JSON" | jq -r '[.openwrt_release, .kenzo_commit, .small_commit, .golang_commit] | join("|")')"
+              CUR_SIG="${RELEASE}|${KENZO_REV:0:12}|${SMALL_REV:0:12}|${GOLANG_REV:0:12}"
+              echo "Live sig: ${LIVE_SIG}"
+              echo "Cur  sig: ${CUR_SIG}"
+              if [ "$LIVE_SIG" = "$CUR_SIG" ]; then
+                echo "Upstream unchanged; skipping scheduled build."
+                SHOULD_BUILD="false"
+              fi
+            fi
+          fi
+
+          MATRIX="$(python3 - "$ARCHES" <<'PYEOF'
+          import json, sys
+          choice = sys.argv[1]
+          all_targets = [
+              {"arch": "aarch64_cortex-a53", "target": "mediatek", "subtarget": "filogic"},
+              {"arch": "x86_64",             "target": "x86",      "subtarget": "64"},
+              {"arch": "aarch64_generic",    "target": "armsr",    "subtarget": "armv8"},
+          ]
+          selected = all_targets if choice == "all" else [t for t in all_targets if t["arch"] == choice]
+          print(json.dumps({"include": selected}, separators=(",", ":")))
+          PYEOF
+          )"
+
+          {
+            echo "should_build=${SHOULD_BUILD}"
+            echo "openwrt_release=${RELEASE}"
+            echo "openwrt_series=${SERIES}"
+            echo "kenzo_commit=${KENZO_REV}"
+            echo "small_commit=${SMALL_REV}"
+            echo "golang_commit=${GOLANG_REV}"
+            echo "matrix=${MATRIX}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.arch }})
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.check.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/lib/android \
+            /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift
+          df -h /
+
+      - name: Build Debian 12 OpenWrt SDK image
+        run: docker build -t openwrt-sdk-builder:bookworm .
+
+      - name: Cache OpenWrt SDK tarball
+        uses: actions/cache@v4
+        with:
+          path: cache/sdk
+          key: sdk-${{ needs.check.outputs.openwrt_release }}-${{ matrix.target }}-${{ matrix.subtarget }}
+
+      - name: Download OpenWrt SDK tarball
+        id: sdk
+        env:
+          RELEASE: ${{ needs.check.outputs.openwrt_release }}
+          TARGET: ${{ matrix.target }}
+          SUBTARGET: ${{ matrix.subtarget }}
+        run: |
+          set -euo pipefail
+          mkdir -p cache/sdk
+          SDK_INDEX_URL="https://downloads.openwrt.org/releases/${RELEASE}/targets/${TARGET}/${SUBTARGET}/"
+          SDK_FILE="$(ls -1 cache/sdk/ 2>/dev/null | grep -E "^openwrt-sdk-${RELEASE}-${TARGET}-${SUBTARGET}_.*\.Linux-x86_64\.tar\.zst$" | head -n1 || true)"
+          if [ -z "$SDK_FILE" ]; then
+            SDK_FILE="$(curl -fsSL --retry 3 "$SDK_INDEX_URL" | grep -oE "openwrt-sdk-${RELEASE}-${TARGET}-${SUBTARGET}_[^\"]+Linux-x86_64\.tar\.zst" | head -n1)"
+            [ -n "$SDK_FILE" ] || { echo "SDK tarball not found at ${SDK_INDEX_URL}" >&2; exit 1; }
+            curl -fSL --retry 3 -o "cache/sdk/${SDK_FILE}.part" "${SDK_INDEX_URL}${SDK_FILE}"
+            mv "cache/sdk/${SDK_FILE}.part" "cache/sdk/${SDK_FILE}"
+          fi
+          echo "sdk_file=${SDK_FILE}" >> "$GITHUB_OUTPUT"
+          ls -lh "cache/sdk/${SDK_FILE}"
+
+      - name: Prepare ECDSA signing key pair
+        env:
+          APK_PRIVATE_KEY: ${{ secrets.APK_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p .run-keys
+          chmod 700 .run-keys
+          if [ -z "$APK_PRIVATE_KEY" ]; then
+            echo "ERROR: repository secret APK_PRIVATE_KEY is not set." >&2
+            exit 1
+          fi
+          printf '%s\n' "$APK_PRIVATE_KEY" > .run-keys/private-key.pem
+          chmod 600 .run-keys/private-key.pem
+          openssl pkey -in .run-keys/private-key.pem -pubout -out .run-keys/public-key.pem
+          if [ -f keys/public-key.pem ]; then
+            diff -u keys/public-key.pem .run-keys/public-key.pem
+          fi
+          sudo chown -R 1001:1001 .run-keys
+
+      - name: Compile all packages in Debian 12 SDK container
+        env:
+          OPENWRT_RELEASE: ${{ needs.check.outputs.openwrt_release }}
+          OPENWRT_SERIES: ${{ needs.check.outputs.openwrt_series }}
+          OPENWRT_TARGET: ${{ matrix.target }}
+          OPENWRT_SUBTARGET: ${{ matrix.subtarget }}
+          OPENWRT_ARCH: ${{ matrix.arch }}
+          SDK_FILE: ${{ steps.sdk.outputs.sdk_file }}
+          KENZO_COMMIT: ${{ needs.check.outputs.kenzo_commit }}
+          SMALL_COMMIT: ${{ needs.check.outputs.small_commit }}
+          GOLANG_COMMIT: ${{ needs.check.outputs.golang_commit }}
+        run: |
+          set -euo pipefail
+          START_TS="$(date +%s)"
+          mkdir -p work dl-cache "out/${OPENWRT_ARCH}/logs"
+          sudo chown -R 1001:1001 work dl-cache "out/${OPENWRT_ARCH}"
+
+          docker run --rm \
+            --cpus=4 \
+            -e OPENWRT_RELEASE="$OPENWRT_RELEASE" \
+            -e OPENWRT_TARGET="$OPENWRT_TARGET" \
+            -e OPENWRT_SUBTARGET="$OPENWRT_SUBTARGET" \
+            -e OPENWRT_ARCH="$OPENWRT_ARCH" \
+            -e KENZO_REPO="$KENZO_REPO" \
+            -e SMALL_REPO="$SMALL_REPO" \
+            -e GOLANG_REPO="$GOLANG_REPO" \
+            -e GOLANG_BRANCH="$GOLANG_BRANCH" \
+            -e BUILD_JOBS="4" \
+            -e PKG_TIMEOUT="900" \
+            -e SDK_FILE="$SDK_FILE" \
+            -v "${PWD}/work:/work" \
+            -v "${PWD}/cache/sdk:/sdk-cache:ro" \
+            -v "${PWD}/dl-cache:/dl-cache" \
+            -v "${PWD}/.run-keys:/keys:ro" \
+            -v "${PWD}/out/${OPENWRT_ARCH}:/staging" \
+            -v "${PWD}/scripts:/scripts:ro" \
+            openwrt-sdk-builder:bookworm \
+            /bin/bash /scripts/inside-container-build.sh
+
+          END_TS="$(date +%s)"
+          DURATION="$((END_TS - START_TS))"
+          BUILT_AT="$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M CST')"
+          sudo chown -R "$(id -u):$(id -g)" "out/${OPENWRT_ARCH}"
+
+          python3 scripts/generate-manifest.py \
+            --staging "out/${OPENWRT_ARCH}" \
+            --release "$OPENWRT_RELEASE" \
+            --series "$OPENWRT_SERIES" \
+            --target "${OPENWRT_TARGET}/${OPENWRT_SUBTARGET}" \
+            --arch "$OPENWRT_ARCH" \
+            --kenzo-commit "$KENZO_COMMIT" \
+            --small-commit "$SMALL_COMMIT" \
+            --golang-commit "$GOLANG_COMMIT" \
+            --built-at "$BUILT_AT" \
+            --duration-sec "$DURATION" \
+            --failed-tsv "out/${OPENWRT_ARCH}/failed.tsv"
+
+          rm -f "out/${OPENWRT_ARCH}/failed.tsv"
+          rm -rf work .run-keys
+
+      - name: Upload architecture artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ matrix.arch }}
+          path: out/${{ matrix.arch }}
+          retention-days: 3
+
+  publish:
+    name: Deploy GitHub Pages
+    needs: [check, build]
+    if: ${{ always() && needs.check.outputs.should_build == 'true' && (needs.build.result == 'success' || needs.build.result == 'failure') }}
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: apk-*
+          path: downloaded
+
+      - name: Assemble GitHub Pages site
+        env:
+          OPENWRT_RELEASE: ${{ needs.check.outputs.openwrt_release }}
+          OPENWRT_SERIES: ${{ needs.check.outputs.openwrt_series }}
+          KENZO_COMMIT: ${{ needs.check.outputs.kenzo_commit }}
+          SMALL_COMMIT: ${{ needs.check.outputs.small_commit }}
+          GOLANG_COMMIT: ${{ needs.check.outputs.golang_commit }}
+        run: |
+          set -euo pipefail
+          rm -rf _site
+          mkdir -p "_site/${OPENWRT_SERIES}"
+          touch _site/.nojekyll
+          cp -f web/index.html web/style.css web/app.js web/favicon.svg _site/
+          cp -f keys/public-key.pem _site/public-key.pem
+
+          ARCH_FOUND=0
+          for d in downloaded/apk-*; do
+            [ -d "$d" ] || continue
+            arch="${d##*/apk-}"
+            [ -s "${d}/packages.adb" ] || continue
+            mv "$d" "_site/${OPENWRT_SERIES}/${arch}"
+            ARCH_FOUND="$((ARCH_FOUND + 1))"
+          done
+
+          if [ "$ARCH_FOUND" -eq 0 ]; then
+            echo "ERROR: no valid architecture artifact available to publish." >&2
+            exit 1
+          fi
+
+          BUILT_AT="$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M CST')"
+          python3 scripts/build-catalog.py \
+            --site-dir _site \
+            --series "$OPENWRT_SERIES" \
+            --release "$OPENWRT_RELEASE" \
+            --kenzo-commit "$KENZO_COMMIT" \
+            --small-commit "$SMALL_COMMIT" \
+            --golang-commit "$GOLANG_COMMIT" \
+            --built-at "$BUILT_AT"
+
+          du -sh _site "_site/${OPENWRT_SERIES}"/*
+          cat _site/catalog.json
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

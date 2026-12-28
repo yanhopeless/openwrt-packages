@@ -1,0 +1,10 @@
+# Build outputs & local scratch
+work/
+out/
+_site/
+cache/
+*.pem
+!keys/public-key.pem
+__pycache__/
+*.pyc
+.DS_Store
