@@ -5,9 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>OpenWrt APK</title>
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
-  <link rel="stylesheet" href="style.css?v=1">
+  <link rel="stylesheet" href="style.css?v=2">
 </head>
 <body>
+  <a class="skip-link" href="#main-content">跳到正文</a>
+
   <header class="site-header" id="site-header">
     <div class="container header-inner">
       <div class="brand-group">
@@ -15,17 +17,20 @@
         <span class="brand-meta" id="header-target">25.12</span>
       </div>
       <nav class="header-nav" aria-label="导航">
-        <a href="public-key.pem" download="openwrt-packages.pem">公钥</a>
-        <a id="nav-index" href="#feed-setup">索引</a>
-        <a id="nav-sha" href="#feed-setup">校验</a>
-        <a href="#feed-setup">软件源</a>
-        <a href="https://github.com/yanhopeless/openwrt-packages" target="_blank" rel="noopener">GitHub</a>
+        <button
+          type="button"
+          class="nav-action"
+          id="feed-toggle"
+          aria-expanded="false"
+          aria-controls="feed-drawer"
+        >软件源</button>
+        <a class="nav-link" href="https://github.com/yanhopeless/openwrt-packages" target="_blank" rel="noopener">GitHub</a>
         <button type="button" class="theme-toggle" id="theme-toggle" aria-label="切换深浅色">深色</button>
       </nav>
     </div>
   </header>
 
-  <main class="container main-content">
+  <main class="container main-content" id="main-content" tabindex="-1">
     <section class="overview" aria-label="构建概况">
       <div class="overview-copy">
         <h1 class="page-heading">软件包列表</h1>
@@ -33,51 +38,123 @@
       </div>
       <div class="overview-right">
         <div class="arch-wrap">
-          <label class="arch-label" for="arch-select">架构</label>
-          <select id="arch-select" class="arch-select" aria-label="选择目标架构"></select>
+          <span class="overview-label" id="arch-label">架构</span>
+          <div class="arch-picker" id="arch-picker">
+            <button
+              type="button"
+              class="arch-trigger"
+              id="arch-trigger"
+              aria-labelledby="arch-label arch-trigger-text"
+              aria-haspopup="listbox"
+              aria-expanded="false"
+              aria-controls="arch-listbox"
+            >
+              <span class="arch-trigger-text" id="arch-trigger-text">读取中...</span>
+              <svg class="arch-chevron" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+            <div class="arch-popover hidden" id="arch-popover" role="dialog" aria-label="选择目标架构">
+              <div class="arch-popover-head">
+                <label class="sr-only" for="arch-search">筛选架构或平台</label>
+                <input
+                  id="arch-search"
+                  class="arch-search"
+                  type="search"
+                  placeholder="筛选架构或平台，如 filogic / x86 / mt7621"
+                  autocomplete="off"
+                  spellcheck="false"
+                >
+                <div class="arch-hint">
+                  <span>路由器查询架构：<code>apk --print-arch</code></span>
+                  <button type="button" class="arch-hint-copy" id="copy-print-arch">复制</button>
+                </div>
+              </div>
+              <div class="arch-listbox" id="arch-listbox" role="listbox" aria-labelledby="arch-label"></div>
+            </div>
+          </div>
         </div>
         <dl class="overview-stats">
           <div>
-            <dt>可用</dt>
+            <dt class="overview-label">可用</dt>
             <dd id="metric-ok">-</dd>
           </div>
           <div>
-            <dt>大小</dt>
+            <dt class="overview-label">大小</dt>
             <dd id="metric-size">-</dd>
           </div>
           <div>
-            <dt>失败</dt>
-            <dd><button type="button" class="metric-link" id="metric-fail">-</button></dd>
+            <dt class="overview-label">失败</dt>
+            <dd><button type="button" class="metric-link" id="metric-fail" disabled>-</button></dd>
           </div>
         </dl>
       </div>
     </section>
 
+    <section class="feed-drawer hidden" id="feed-drawer" aria-label="OpenWrt 软件源">
+      <div class="feed-drawer-head">
+        <div class="feed-drawer-title-group">
+          <h2 class="section-heading">OpenWrt 软件源</h2>
+          <span class="feed-drawer-arch" id="feed-arch-label"></span>
+        </div>
+        <div class="feed-drawer-actions">
+          <button type="button" class="copy-btn" data-copy-target="setup-cmd">复制命令</button>
+          <button type="button" class="drawer-close" id="feed-close" aria-label="收起软件源">收起</button>
+        </div>
+      </div>
+      <div class="code-block">
+        <pre id="setup-cmd">读取中...</pre>
+      </div>
+      <div class="feed-drawer-foot">
+        <p class="section-note">
+          支持 LuCI 网页「软件包」直接安装，或执行 <code>apk add luci-app-lucky</code>；如需严格隔离官方同名包，在 URL 前加 <code>@kenzo</code> 与空格。
+        </p>
+        <div class="feed-files" aria-label="签名与校验文件">
+          <a class="file-link" href="public-key.pem" download="kenzo-oss.pem">ECDSA 公钥</a>
+          <a class="file-link" id="feed-index-link" href="public-key.pem" download="packages.adb">packages.adb</a>
+          <a class="file-link" id="feed-sha-link" href="public-key.pem" target="_blank" rel="noopener">sha256sums</a>
+        </div>
+      </div>
+    </section>
+
     <section class="filter-bar" aria-label="筛选">
       <div class="search-field">
-        <label class="sr-only" for="search-input">搜索包名或文件名</label>
+        <label class="sr-only" for="search-input">搜索包名、版本或文件名</label>
         <input
           id="search-input"
           class="search-input"
           type="search"
-          placeholder="搜索包名或文件名"
+          placeholder="搜索包名、版本或文件名"
           autocomplete="off"
           spellcheck="false"
         >
+        <kbd class="search-kbd" id="search-kbd" aria-hidden="true">/</kbd>
+        <button type="button" class="search-clear hidden" id="search-clear" aria-label="清空搜索">
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </button>
       </div>
-      <div class="segmented" role="tablist" aria-label="分类" id="category-tabs">
-        <button type="button" role="tab" aria-selected="true" data-cat="all">全部<span class="tab-num" data-count="all"></span></button>
-        <button type="button" role="tab" aria-selected="false" data-cat="bin">核心<span class="tab-num" data-count="bin"></span></button>
-        <button type="button" role="tab" aria-selected="false" data-cat="luci">LuCI<span class="tab-num" data-count="luci"></span></button>
-        <button type="button" role="tab" aria-selected="false" data-cat="theme">主题<span class="tab-num" data-count="theme"></span></button>
-        <button type="button" role="tab" aria-selected="false" data-cat="i18n">中文<span class="tab-num" data-count="i18n"></span></button>
-        <button type="button" role="tab" aria-selected="false" data-cat="failed">失败<span class="tab-num" data-count="failed"></span></button>
+      <div class="tabs-cluster">
+        <div class="segmented" role="tablist" aria-label="软件包分类" id="category-tabs">
+          <button type="button" role="tab" id="tab-all" aria-controls="catalog-root" aria-selected="true" tabindex="0" data-cat="all">全部<span class="tab-num" data-count="all"></span></button>
+          <button type="button" role="tab" id="tab-bin" aria-controls="catalog-root" aria-selected="false" tabindex="-1" data-cat="bin">核心<span class="tab-num" data-count="bin"></span></button>
+          <button type="button" role="tab" id="tab-luci" aria-controls="catalog-root" aria-selected="false" tabindex="-1" data-cat="luci">LuCI<span class="tab-num" data-count="luci"></span></button>
+          <button type="button" role="tab" id="tab-theme" aria-controls="catalog-root" aria-selected="false" tabindex="-1" data-cat="theme">主题<span class="tab-num" data-count="theme"></span></button>
+          <button type="button" role="tab" id="tab-i18n" aria-controls="catalog-root" aria-selected="false" tabindex="-1" data-cat="i18n">中文<span class="tab-num" data-count="i18n"></span></button>
+        </div>
+        <button type="button" class="diag-tab hidden" id="tab-failed" aria-pressed="false" data-cat="failed">
+          失败<span class="tab-num" data-count="failed"></span>
+        </button>
       </div>
     </section>
 
     <div class="result-bar">
-      <span id="list-status"></span>
-      <div class="sort-wrap">
+      <div class="result-status-group">
+        <span id="list-status" aria-live="polite">读取中...</span>
+        <button type="button" class="filter-chip hidden" id="selected-only-toggle" aria-pressed="false"></button>
+      </div>
+      <div class="sort-wrap" id="sort-wrap">
         <label class="sr-only" for="sort-select">排序</label>
         <select id="sort-select" class="sort-select">
           <option value="group">按分类</option>
@@ -88,38 +165,42 @@
       </div>
     </div>
 
-    <section id="catalog-root" class="catalog-root" aria-label="软件包"></section>
-
-    <section class="setup-section" id="feed-setup" aria-label="软件源">
-      <h2 class="section-heading">OpenWrt 软件源</h2>
-      <div class="code-block">
-        <pre id="setup-cmd">读取中...</pre>
-        <button type="button" class="copy-btn" data-copy-target="setup-cmd">复制</button>
-      </div>
-      <p class="section-note">
-        支持 LuCI 网页「软件包」直接安装，或执行 <code>apk add luci-app-lucky luci-i18n-lucky-zh-cn</code>；如需严格隔离官方同名包，可在 URL 前加 <code>@kenzo </code>。
-      </p>
-    </section>
+    <section id="catalog-root" class="catalog-root" role="tabpanel" aria-labelledby="tab-all" aria-busy="true"></section>
   </main>
 
   <div class="batch-bar hidden" id="batch-bar" role="region" aria-label="批量操作">
     <div class="container batch-inner">
-      <span class="batch-info" id="batch-info">已选 0</span>
+      <div class="batch-left">
+        <button type="button" class="batch-info-btn" id="batch-info" aria-live="polite" title="点击筛选仅看已选">已选 0</button>
+        <label class="batch-i18n-opt">
+          <input type="checkbox" id="batch-include-i18n" class="pkg-check" checked>
+          <span>含中文包</span>
+        </label>
+      </div>
       <div class="batch-actions">
         <button type="button" class="batch-primary" id="batch-download">下载已选</button>
         <button type="button" class="batch-secondary" id="batch-copy">复制命令</button>
         <button type="button" class="batch-clear" id="batch-clear">清空</button>
       </div>
+      <p class="batch-hint hidden" id="batch-hint" aria-live="polite"></p>
     </div>
   </div>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <a href="https://github.com/kenzok8/openwrt-packages" target="_blank" rel="noopener">kenzok8/openwrt-packages</a>
+      <div class="footer-links">
+        <a href="https://github.com/kenzok8/openwrt-packages" target="_blank" rel="noopener">kenzok8/openwrt-packages</a>
+        <span class="footer-sep" aria-hidden="true">·</span>
+        <a href="public-key.pem" download="kenzo-oss.pem">ECDSA 公钥</a>
+        <span class="footer-sep" aria-hidden="true">·</span>
+        <a id="footer-sha-link" href="public-key.pem" target="_blank" rel="noopener">校验文件</a>
+      </div>
       <span id="footer-commit">GitHub Actions</span>
     </div>
   </footer>
 
-  <script src="app.js?v=1"></script>
+  <div class="sr-only" id="sr-announce" aria-live="polite" aria-atomic="true"></div>
+
+  <script src="app.js?v=2"></script>
 </body>
 </html>
