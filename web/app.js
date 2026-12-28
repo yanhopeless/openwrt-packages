@@ -69,7 +69,8 @@
     feedDrawer.classList.toggle("hidden", !open);
     feedToggle.setAttribute("aria-expanded", open ? "true" : "false");
     if (open) {
-      feedDrawer.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      feedDrawer.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "nearest" });
     }
   }
 

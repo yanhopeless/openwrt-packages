@@ -6,7 +6,7 @@
   --surface-hover: #f2f5f7;
   --row-selected: #f0f7f9;
   --border: #dce2e7;
-  --border-strong: #828d99;
+  --border-strong: #7a8692;
   --text: #121518;
   --text-muted: #525b64;
   --accent: #0f5c6e;
@@ -496,7 +496,7 @@ a:hover {
 
 .arch-quick-btn[aria-current="true"] {
   background: var(--accent-tint);
-  border-color: var(--accent-border);
+  border-color: var(--accent);
   color: var(--accent);
   font-weight: 600;
 }
@@ -1033,7 +1033,7 @@ a:hover {
 
 .pkg-table thead th {
   position: sticky;
-  top: 54px;
+  top: 55px;
   z-index: 10;
   text-align: left;
   font-size: var(--text-sm);
@@ -1569,12 +1569,34 @@ a:hover {
 
 /* Tablet (<= 960px) */
 @media (max-width: 960px) {
+  .pkg-table thead th,
+  .pkg-table tbody td {
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+
   .col-ver {
-    width: 130px;
+    width: 120px;
+    max-width: 120px;
+  }
+
+  .pkg-ver {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .col-size {
+    width: 78px;
   }
 
   .col-actions {
-    width: 226px;
+    width: 214px;
+  }
+
+  .row-actions {
+    grid-template-columns: 60px 52px 66px;
+    gap: 4px;
   }
 }
 
@@ -1677,6 +1699,12 @@ a:hover {
     align-items: center;
   }
 
+  .arch-hint-copy,
+  .arch-quick-btn {
+    min-height: 34px;
+    padding: 4px 10px;
+  }
+
   .overview-stats {
     width: 100%;
     gap: 18px;
@@ -1717,6 +1745,18 @@ a:hover {
 
   .code-block pre {
     padding-bottom: 10px;
+  }
+
+  .file-link {
+    min-height: 36px;
+    padding: 6px 0;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .filter-chip {
+    min-height: 36px;
+    padding: 4px 10px;
   }
 
   .filter-bar {
@@ -1776,7 +1816,21 @@ a:hover {
   .group-select-btn {
     display: inline-flex;
     align-items: center;
+    min-height: 40px;
+  }
+
+  .batch-info-btn {
+    min-height: 40px;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .footer-links a,
+  #footer-commit a {
     min-height: 36px;
+    padding: 6px 0;
+    display: inline-flex;
+    align-items: center;
   }
 
   .pkg-table thead {
@@ -1932,9 +1986,29 @@ a:hover {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    transition-duration: 0.01ms !important;
+  html {
+    scroll-behavior: auto;
+  }
+
+  .site-header,
+  .skip-link,
+  .arch-chevron,
+  .nav-action,
+  .nav-link,
+  .theme-toggle,
+  .arch-trigger,
+  .arch-quick-btn,
+  .copy-btn,
+  .search-input,
+  .segmented button,
+  .diag-tab,
+  .pkg-table tbody tr,
+  .dl-link,
+  .i18n-link,
+  .copy-inline,
+  .i18n-disclosure summary,
+  .batch-primary,
+  .batch-secondary {
+    transition: none;
   }
 }
