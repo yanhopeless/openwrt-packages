@@ -10,6 +10,7 @@
   const archTriggerText = document.getElementById("arch-trigger-text");
   const archPopover = document.getElementById("arch-popover");
   const archSearch = document.getElementById("arch-search");
+  const archQuick = document.getElementById("arch-quick");
   const archListbox = document.getElementById("arch-listbox");
   const searchInput = document.getElementById("search-input");
   const searchKbd = document.getElementById("search-kbd");
@@ -30,6 +31,7 @@
 
   const VALID_CATS = new Set(["all", "bin", "luci", "theme", "i18n", "failed"]);
   const FAMILY_ORDER = ["AArch64", "x86", "ARM", "MIPS", "RISC-V", "LoongArch", "PowerPC", "Other"];
+  const QUICK_ARCHES = ["aarch64_cortex-a53", "x86_64", "aarch64_generic", "mipsel_24kc"];
 
   function announce(msg) {
     if (!srAnnounce) return;
@@ -406,11 +408,11 @@
       const copyBtn = document.createElement("button");
       copyBtn.type = "button";
       copyBtn.className = "copy-inline action-slot-copy";
-      copyBtn.textContent = "命令";
+      copyBtn.textContent = "复制命令";
       const cmd = p.i18n_name ? "apk add " + p.name + " " + p.i18n_name : "apk add " + p.name;
       copyBtn.title = "复制：" + cmd;
       copyBtn.setAttribute("aria-label", "复制 " + p.name + " 安装命令");
-      copyBtn.addEventListener("click", () => copyText(cmd, copyBtn, "命令", "已复制 " + p.name + " 安装命令"));
+      copyBtn.addEventListener("click", () => copyText(cmd, copyBtn, "复制命令", "已复制 " + p.name + " 安装命令"));
       actions.appendChild(copyBtn);
 
       tdAct.appendChild(actions);
@@ -653,10 +655,11 @@
       );
     });
 
+    const filteredBytes = filtered.reduce((s, p) => s + (p.size || 0), 0);
     statusEl.textContent =
       filtered.length === allPkgs.length
-        ? allPkgs.length + " 个软件包"
-        : filtered.length + " / " + allPkgs.length + " 个软件包";
+        ? allPkgs.length + " 个软件包 · " + formatBytes(filteredBytes)
+        : filtered.length + " / " + allPkgs.length + " 个软件包 · " + formatBytes(filteredBytes);
 
     if (filtered.length === 0) {
       const box = document.createElement("div");
@@ -837,13 +840,15 @@
         }
 
         document.getElementById("header-target").textContent = data.openwrt_release + " / " + data.arch;
-        document.getElementById("summary-line").textContent =
-          data.openwrt_release +
-          " · ECDSA 签名 · 构建于 " +
-          data.built_at +
-          "（耗时 " +
-          data.duration_human +
-          "）· 每日 08:00 CST 增量构建";
+        const summaryEl = document.getElementById("summary-line");
+        summaryEl.innerHTML = "";
+        const verSpan = document.createElement("span");
+        verSpan.className = "summary-ver";
+        verSpan.textContent = data.openwrt_release + " · ";
+        summaryEl.append(
+          verSpan,
+          document.createTextNode("ECDSA 签名 · 更新于 " + data.built_at + " · 每日 08:00 增量更新")
+        );
 
         document.getElementById("metric-ok").textContent = String(pkgs.length);
         const totalBytes = pkgs.reduce((acc, p) => acc + (p.size || 0), 0);
@@ -910,7 +915,36 @@
     );
   }
 
+  function renderQuickArches() {
+    const arches = state.catalog?.arches || [];
+    const byName = new Map(arches.map((a) => [a.arch, a]));
+    const picks = QUICK_ARCHES.map((k) => byName.get(k)).filter(Boolean);
+    if (picks.length === 0 || state.archFilter.trim()) {
+      archQuick.classList.add("hidden");
+      return;
+    }
+    archQuick.innerHTML = "";
+    const lbl = document.createElement("span");
+    lbl.className = "arch-quick-label";
+    lbl.textContent = "常用：";
+    archQuick.appendChild(lbl);
+    for (const a of picks) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "arch-quick-btn";
+      btn.textContent = a.arch;
+      if (a.arch === state.currentArch) btn.setAttribute("aria-current", "true");
+      btn.addEventListener("click", () => {
+        closeArchPopover(true);
+        if (a.arch !== state.currentArch) loadArch(a, "");
+      });
+      archQuick.appendChild(btn);
+    }
+    archQuick.classList.remove("hidden");
+  }
+
   function renderArchList() {
+    renderQuickArches();
     const list = getFilteredArches();
     archListbox.innerHTML = "";
     if (list.length === 0) {

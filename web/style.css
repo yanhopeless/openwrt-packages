@@ -319,10 +319,14 @@ a:hover {
   font-variant-numeric: tabular-nums;
 }
 
+.summary-ver {
+  display: none;
+}
+
 .overview-right {
   display: flex;
   align-items: flex-start;
-  gap: 28px;
+  gap: 24px;
   flex-wrap: wrap;
 }
 
@@ -347,7 +351,7 @@ a:hover {
 
 .arch-trigger {
   height: 34px;
-  min-width: 228px;
+  min-width: 220px;
   max-width: 340px;
   padding: 0 10px 0 11px;
   display: inline-flex;
@@ -389,7 +393,7 @@ a:hover {
 .arch-popover {
   position: absolute;
   top: calc(100% + 6px);
-  right: 0;
+  left: 0;
   z-index: 50;
   width: min(380px, calc(100vw - 32px));
   background: var(--surface);
@@ -458,6 +462,43 @@ a:hover {
 
 .arch-hint-copy:hover {
   border-color: var(--accent);
+}
+
+.arch-quick {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.arch-quick-label {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.arch-quick-btn {
+  appearance: none;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  padding: 2px 7px;
+  cursor: pointer;
+  transition: border-color 140ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.arch-quick-btn:hover {
+  border-color: var(--accent);
+}
+
+.arch-quick-btn[aria-current="true"] {
+  background: var(--accent-tint);
+  border-color: var(--accent-border);
+  color: var(--accent);
+  font-weight: 600;
 }
 
 .arch-listbox {
@@ -840,7 +881,7 @@ a:hover {
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-radius: 6px;
-  color: var(--danger);
+  color: var(--text-muted);
   font-family: inherit;
   font-size: var(--text-sm);
   padding: 6px 11px;
@@ -848,15 +889,17 @@ a:hover {
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
   transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1),
-    border-color 140ms cubic-bezier(0.22, 1, 0.36, 1);
+    border-color 140ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 140ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .diag-tab:hover {
-  background: var(--danger-tint);
-  border-color: var(--danger-border);
+  color: var(--text);
+  border-color: var(--text-muted);
 }
 
 .diag-tab[aria-pressed="true"] {
+  color: var(--danger);
   background: var(--danger-tint);
   border-color: var(--danger);
   font-weight: 500;
@@ -868,8 +911,8 @@ a:hover {
 }
 
 .diag-tab .tab-num {
-  color: inherit;
-  opacity: 0.85;
+  color: var(--danger);
+  font-weight: 600;
 }
 
 /* Result & sort bar */
@@ -978,16 +1021,20 @@ a:hover {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 8px;
-  overflow: hidden;
+  overflow: visible;
 }
 
 .pkg-table {
   width: 100%;
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
   font-size: var(--text-body);
 }
 
 .pkg-table thead th {
+  position: sticky;
+  top: 54px;
+  z-index: 10;
   text-align: left;
   font-size: var(--text-sm);
   font-weight: 500;
@@ -995,6 +1042,28 @@ a:hover {
   background: var(--surface-subtle);
   padding: 9px 14px;
   border-bottom: 1px solid var(--border);
+}
+
+.pkg-table thead th:first-child {
+  border-top-left-radius: 7px;
+}
+
+.pkg-table thead th:last-child {
+  border-top-right-radius: 7px;
+}
+
+.pkg-table tbody tr:last-child td:first-child {
+  border-bottom-left-radius: 7px;
+}
+
+.pkg-table tbody tr:last-child td:last-child {
+  border-bottom-right-radius: 7px;
+}
+
+.i18n-disclosure .pkg-table thead th:first-child,
+.i18n-disclosure .pkg-table thead th:last-child {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
 }
 
 .pkg-table thead th.col-size,
@@ -1061,7 +1130,7 @@ a:hover {
 }
 
 .col-actions {
-  width: 220px;
+  width: 238px;
   text-align: right;
   white-space: nowrap;
 }
@@ -1088,10 +1157,10 @@ a:hover {
   white-space: nowrap;
 }
 
-/* Fixed-slot alignment so Download & Command stay vertically aligned */
+/* Fixed-slot alignment so Download & Copy Command stay vertically aligned */
 .row-actions {
   display: inline-grid;
-  grid-template-columns: 66px 56px 48px;
+  grid-template-columns: 66px 56px 70px;
   align-items: center;
   justify-items: end;
   gap: 6px;
@@ -1491,14 +1560,21 @@ a:hover {
   color: var(--border-strong);
 }
 
+/* Compact laptop (<= 1160px) */
+@media (max-width: 1160px) {
+  .arch-trigger {
+    max-width: 290px;
+  }
+}
+
 /* Tablet (<= 960px) */
 @media (max-width: 960px) {
   .col-ver {
-    width: 136px;
+    width: 130px;
   }
 
   .col-actions {
-    width: 196px;
+    width: 226px;
   }
 }
 
@@ -1556,8 +1632,12 @@ a:hover {
   }
 
   .overview {
-    gap: 12px;
-    padding-bottom: 14px;
+    gap: 10px;
+    padding-bottom: 12px;
+  }
+
+  .summary-ver {
+    display: inline;
   }
 
   .page-heading {
@@ -1566,7 +1646,7 @@ a:hover {
 
   .overview-right {
     width: 100%;
-    gap: 12px;
+    gap: 10px;
     flex-direction: column;
     align-items: stretch;
   }
@@ -1599,22 +1679,31 @@ a:hover {
 
   .overview-stats {
     width: 100%;
-    gap: 24px;
+    gap: 18px;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  .overview-stats div {
+    flex-direction: row;
+    align-items: baseline;
+    gap: 6px;
   }
 
   .overview-stats dd {
     height: auto;
-    min-height: 36px;
+    min-height: 0;
     font-size: var(--text-body);
   }
 
   .metric-link {
     min-width: 44px;
     min-height: 44px;
-    padding: 8px 10px;
-    margin: -8px -10px;
+    padding: 10px;
+    margin: -10px;
     display: inline-flex;
     align-items: center;
+    justify-content: center;
   }
 
   .feed-drawer {
@@ -1760,6 +1849,10 @@ a:hover {
     gap: 8px;
   }
 
+  .action-slot-dl {
+    order: -1;
+  }
+
   .pkg-file {
     display: none;
   }
@@ -1812,6 +1905,29 @@ a:hover {
   .batch-secondary {
     flex: 1;
     text-align: center;
+  }
+}
+
+/* Compact phone (<= 420px): keep header brand & controls uncluttered */
+@media (max-width: 420px) {
+  .container {
+    padding: 0 12px;
+  }
+
+  .header-nav {
+    gap: 6px;
+  }
+
+  .header-nav .nav-link {
+    display: none;
+  }
+
+  .nav-action {
+    padding: 0 10px;
+  }
+
+  .theme-toggle {
+    padding: 0 9px;
   }
 }
 
