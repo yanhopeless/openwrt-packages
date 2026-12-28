@@ -843,7 +843,7 @@
           data.built_at +
           "（耗时 " +
           data.duration_human +
-          "）· 每周三、日 01:00 CST";
+          "）· 每日 08:00 CST 增量构建";
 
         document.getElementById("metric-ok").textContent = String(pkgs.length);
         const totalBytes = pkgs.reduce((acc, p) => acc + (p.size || 0), 0);
