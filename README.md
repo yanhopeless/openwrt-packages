@@ -8,22 +8,22 @@
 
 ## OpenWrt 接入方式
 
-在路由器执行（自动读取当前设备 `DISTRIB_ARCH` 匹配对应架构源）：
+在路由器执行（自动读取当前设备 `DISTRIB_ARCH` 匹配对应架构源，独立写入 `/etc/apk/repositories.d/kenzo.list`）：
 
 ```sh
 ARCH="$(. /etc/openwrt_release && echo "$DISTRIB_ARCH")"
-FEED="https://github.com/yanhopeless/openwrt-packages/releases/download/25.12-${ARCH}/packages.adb"
 wget -O /etc/apk/keys/kenzo-oss.pem https://yanhopeless.github.io/openwrt-packages/public-key.pem
-grep -q "$FEED" /etc/apk/repositories.d/customfeeds.list || \
-  echo "@kenzo $FEED" >> /etc/apk/repositories.d/customfeeds.list
+echo "https://github.com/yanhopeless/openwrt-packages/releases/download/25.12-${ARCH}/packages.adb" > /etc/apk/repositories.d/kenzo.list
 apk update
 ```
 
-安装示例（使用 `@kenzo` 标签避免覆盖官方基础包）：
+接入后可直接在 LuCI「系统 → 软件包」网页端搜索一键安装，或在终端执行：
 
 ```sh
-apk add luci-app-lucky@kenzo luci-i18n-lucky-zh-cn@kenzo
+apk add luci-app-lucky luci-i18n-lucky-zh-cn
 ```
+
+> 若希望严格隔离官方同名包（如 `smartdns`），可将 `kenzo.list` 改为 `@kenzo https://...`，安装时显式指定 `apk add <包名>@kenzo`。`quickfile` / `luci-app-quickfile` 因需从源码自举编译 Rust/LLVM 默认跳过，可在手动触发时勾选 `include_rust` 启用。
 
 ## 全平台覆盖清单（35 个 OpenWrt 25.12 官方架构）
 

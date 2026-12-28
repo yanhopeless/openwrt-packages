@@ -37,6 +37,16 @@ log "Replacing feeds/packages/lang/golang with ${GOLANG_REPO} (${GOLANG_BRANCH})
 rm -rf feeds/packages/lang/golang
 git clone --depth=1 -b "${GOLANG_BRANCH}" "${GOLANG_REPO}" feeds/packages/lang/golang
 
+# Upstream OpenWrt 25.12 APK compatibility fixes (non-invasive, idempotent)
+if [ -f feeds/kenzo/luci-theme-design/Makefile ]; then
+  # apk mkpkg rejects a hyphen in PKG_VERSION (e.g. 5.8.0-20240106 -> 5.8.0.20240106)
+  sed -i -E 's/^(PKG_VERSION:=5\.8\.0)-([0-9]+)$/\1.\2/' feeds/kenzo/luci-theme-design/Makefile
+fi
+if [ -f feeds/kenzo/luci-app-subconverter/Makefile ]; then
+  # Makefile hardcodes $(TOPDIR)/package/$(PKG_NAME)/* instead of $(CURDIR)/*
+  sed -i 's|\$(TOPDIR)/package/\$(PKG_NAME)|$(CURDIR)|g' feeds/kenzo/luci-app-subconverter/Makefile
+fi
+
 log "Installing feeds..."
 ./scripts/feeds install -a -p kenzo
 ./scripts/feeds install -a
@@ -86,13 +96,23 @@ else
   done
 fi
 
-ALL_PKGS=("${PKGS_BIN[@]}" "${PKGS_LIB[@]}" "${PKGS_THEME[@]}" "${PKGS_APP[@]}" "${PKGS_HEAVY[@]}")
-TOTAL="${#ALL_PKGS[@]}"
-log "Mode: INCREMENTAL=${INCREMENTAL:-0} · Queued ${TOTAL} source directories from feeds/kenzo."
+# Ensure quickfile always runs before luci-app-quickfile if both are queued
+if [ "${#PKGS_HEAVY[@]}" -gt 1 ]; then
+  ORDERED_HEAVY=()
+  for p in quickfile luci-app-quickfile; do
+    for h in "${PKGS_HEAVY[@]}"; do
+      [ "$h" = "$p" ] && ORDERED_HEAVY+=("$p")
+    done
+  done
+  PKGS_HEAVY=("${ORDERED_HEAVY[@]}")
+fi
+
+CANDIDATE_PKGS=("${PKGS_BIN[@]}" "${PKGS_LIB[@]}" "${PKGS_THEME[@]}" "${PKGS_APP[@]}" "${PKGS_HEAVY[@]}")
+log "Mode: INCREMENTAL=${INCREMENTAL:-0} · Candidate dirs: ${#CANDIDATE_PKGS[@]} (skipped: ${SKIP_PACKAGES:-none})"
 
 : > /staging/failed.tsv
 
-if [ "$TOTAL" -gt 0 ]; then
+if [ "${#CANDIDATE_PKGS[@]}" -gt 0 ]; then
   cat > .config <<'CFG'
 CONFIG_USE_APK=y
 CONFIG_SIGNED_PACKAGES=y
@@ -102,7 +122,7 @@ CONFIG_ALL_KMODS=n
 CONFIG_ALL_NONSHARED=n
 CFG
 
-  python3 - "$SDK_DIR/feeds/kenzo.index" "${ALL_PKGS[@]}" >> .config <<'PYEOF'
+  python3 - "$SDK_DIR/feeds/kenzo.index" "${CANDIDATE_PKGS[@]}" >> .config <<'PYEOF'
 import sys
 from pathlib import Path
 
@@ -115,7 +135,7 @@ selected = []
 for line in index_path.read_text(encoding="utf-8", errors="replace").splitlines():
     if line.startswith("Source-Makefile:"):
         parts = line.split(":", 1)[1].strip().split("/")
-        cur_src = parts[2] if len(parts) >= 4 and parts[0] == "feeds" and parts[1] == "kenzo" else None
+        cur_src = parts[-2] if len(parts) >= 4 and parts[0] == "feeds" and parts[1] == "kenzo" else None
     elif line.startswith("Package:") and cur_src in queued:
         pkg = line.split(":", 1)[1].strip()
         if not pkg or pkg in exclude_subpkgs:
@@ -133,14 +153,148 @@ PYEOF
   SEL_COUNT="$(grep -c '^CONFIG_PACKAGE_.*=m$' .config || true)"
   log "Configured ${SEL_COUNT} module packages in .config."
 
-  # Pre-build Go host toolchain only when at least one selected kenzo Go package is supported on this arch
+  # Filter candidate source dirs to those with at least one enabled subpackage for this arch
+  mapfile -t ALL_PKGS < <(python3 - "$SDK_DIR/feeds/kenzo.index" "$SDK_DIR/.config" "${CANDIDATE_PKGS[@]}" <<'PYEOF'
+import sys
+from pathlib import Path
+
+index_path = Path(sys.argv[1])
+config_path = Path(sys.argv[2])
+candidates = sys.argv[3:]
+
+enabled = set()
+for line in config_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    if line.startswith("CONFIG_PACKAGE_") and (line.endswith("=m") or line.endswith("=y")):
+        enabled.add(line[len("CONFIG_PACKAGE_"):-2])
+
+src_to_pkgs: dict[str, set[str]] = {}
+cur_src = None
+for line in index_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    if line.startswith("Source-Makefile:"):
+        parts = line.split(":", 1)[1].strip().split("/")
+        cur_src = parts[-2] if len(parts) >= 4 and parts[0] == "feeds" and parts[1] == "kenzo" else None
+    elif line.startswith("Package:") and cur_src:
+        pkg = line.split(":", 1)[1].strip()
+        if pkg:
+            src_to_pkgs.setdefault(cur_src, set()).add(pkg)
+
+skipped_arch = []
+for src in candidates:
+    subpkgs = src_to_pkgs.get(src, set())
+    if not subpkgs or (subpkgs & enabled):
+        print(src)
+    else:
+        skipped_arch.append(src)
+
+if skipped_arch:
+    print(f"[container] Skipped {len(skipped_arch)} arch-unsupported package(s): {' '.join(skipped_arch)}", file=sys.stderr)
+PYEOF
+  )
+
+  TOTAL="${#ALL_PKGS[@]}"
+  log "Enabled for ${OPENWRT_ARCH}: ${TOTAL} source directories."
+
+  # Prune unnecessary official runtime DEPENDS from tmp/.packagedeps for pure LuCI, pure Go,
+  # and prebuilt/script packages (runtime DEPENDS in .apk metadata remain 100% intact).
+  if [ -f tmp/.packagedeps ]; then
+    cp -f tmp/.packagedeps tmp/.packagedeps.full
+    python3 - "$SDK_DIR" <<'PYEOF'
+import re
+import sys
+from pathlib import Path
+
+sdk_dir = Path(sys.argv[1])
+deps_path = sdk_dir / "tmp/.packagedeps"
+pruned_list_path = sdk_dir / "tmp/.pruned_kenzo_pkgs"
+
+
+def split_make_tokens(s: str) -> list[str]:
+    tokens = []
+    buf = []
+    depth = 0
+    for ch in s:
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch.isspace() and depth == 0:
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def is_no_c_link(pkg_name: str) -> bool:
+    mf = sdk_dir / "package/feeds/kenzo" / pkg_name / "Makefile"
+    if not mf.is_file():
+        return False
+    text = mf.read_text(encoding="utf-8", errors="replace")
+    if "rust-package.mk" in text:
+        return False
+    if "golang-package.mk" in text:
+        return not bool(re.search(r"CGO_ENABLED\s*[:?]?=\s*1", text))
+    empty_compile = bool(
+        re.search(
+            r"define\s+Build/Compile\b[^\n]*\r?\n(?:\s*(?:#[^\n]*|:|true)?\r?\n)*\s*endef",
+            text,
+        )
+    )
+    if empty_compile:
+        return True
+    if "luci.mk" in text and "define Build/Compile" not in text:
+        return True
+    return False
+
+
+lines = deps_path.read_text(encoding="utf-8", errors="replace").splitlines()
+out_lines = []
+pruned_pkgs = []
+pat = re.compile(r"^(\$\(curdir\)/feeds/kenzo/([^/\s]+)/compile\s*\+=\s*)(.*)$")
+
+for line in lines:
+    m = pat.match(line)
+    if m and is_no_c_link(m.group(2)):
+        prefix, pkg_name, rhs = m.group(1), m.group(2), m.group(3)
+        tokens = split_make_tokens(rhs)
+        kept = [
+            t
+            for t in tokens
+            if "/host/compile" in t or "/feeds/kenzo/" in t or "/feeds/small/" in t
+        ]
+        pruned_pkgs.append(pkg_name)
+        if kept:
+            out_lines.append(prefix + " ".join(kept))
+        # else: drop the line entirely (zero target runtime deps needed at build time)
+    else:
+        out_lines.append(line)
+
+deps_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+pruned_list_path.write_text("\n".join(sorted(set(pruned_pkgs))) + "\n", encoding="utf-8")
+print(f"[deps] Pruned official runtime DEPENDS for {len(set(pruned_pkgs))} pure LuCI/Go/script packages.")
+PYEOF
+    touch tmp/.packagedeps
+  fi
+
+  # Pre-build luci-base/host (po2lmo) once (~3s) so all LuCI packages can compile .po -> .lmo
+  if [ -d package/feeds/luci/luci-base ]; then
+    log "Pre-building luci-base/host (po2lmo)..."
+    make package/feeds/luci/luci-base/host/compile -j"${BUILD_JOBS}" V=s > /staging/logs/_luci-base-host.log 2>&1 \
+      && rm -f /staging/logs/_luci-base-host.log \
+      || log "WARN: luci-base/host pre-build failed (see logs/_luci-base-host.log); continuing."
+  fi
+
+  # Pre-build Go host toolchain only when at least one queued kenzo Go package is enabled on this arch
   NEED_GO=0
   for p in "${ALL_PKGS[@]}"; do
     if grep -q 'golang-package\.mk' "package/feeds/kenzo/${p}/Makefile" 2>/dev/null; then
-      if grep -q "^CONFIG_PACKAGE_${p}=m$" .config 2>/dev/null; then
-        NEED_GO=1
-        break
-      fi
+      NEED_GO=1
+      break
     fi
   done
 
@@ -152,6 +306,21 @@ PYEOF
       rm -f /staging/logs/_golang-host.log
     fi
   fi
+
+  restore_full_deps_for_pkg() {
+    local target_pkg="$1"
+    [ -f tmp/.packagedeps.full ] || return 0
+    grep -Fxq "$target_pkg" tmp/.pruned_kenzo_pkgs 2>/dev/null || return 0
+    local orig_line
+    orig_line="$(grep -E "^\$\(curdir\)/feeds/kenzo/${target_pkg}/compile[[:space:]]*\+=" tmp/.packagedeps.full | head -n1 || true)"
+    if [ -n "$orig_line" ]; then
+      grep -vE "^\$\(curdir\)/feeds/kenzo/${target_pkg}/compile[[:space:]]*\+=" tmp/.packagedeps > tmp/.packagedeps.tmp || true
+      printf '%s\n' "$orig_line" >> tmp/.packagedeps.tmp
+      mv -f tmp/.packagedeps.tmp tmp/.packagedeps
+      touch tmp/.packagedeps
+      log "  Restored full DEPENDS for ${target_pkg} before retry."
+    fi
+  }
 
   OK_SRC=0
   FAIL_SRC=0
@@ -175,6 +344,8 @@ PYEOF
     rc=0
     timeout "$pkg_limit" make "package/feeds/kenzo/${pkg}/compile" -j"${BUILD_JOBS}" V=s > "$log_file" 2>&1 || rc=$?
     if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then
+      # Safety net: if a pruned package failed (e.g. missing link library), restore full deps and retry
+      restore_full_deps_for_pkg "$pkg"
       rc=0
       timeout "$pkg_limit" make "package/feeds/kenzo/${pkg}/compile" -j1 V=s >> "$log_file" 2>&1 || rc=$?
     fi

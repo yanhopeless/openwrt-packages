@@ -234,8 +234,8 @@
       copyBtn.className = "copy-inline";
       copyBtn.textContent = "复制";
       const cmd = p.i18n_name
-        ? "apk add " + p.name + "@kenzo " + p.i18n_name + "@kenzo"
-        : "apk add " + p.name + "@kenzo";
+        ? "apk add " + p.name + " " + p.i18n_name
+        : "apk add " + p.name;
       copyBtn.addEventListener("click", () => copyText(cmd, copyBtn, "复制"));
       actions.appendChild(copyBtn);
 
@@ -440,10 +440,8 @@
     const feedUrl = downloadBase + "/packages.adb";
     const keyUrl = rootUrl + "/public-key.pem";
     document.getElementById("setup-cmd").textContent =
-      'FEED="' + feedUrl + '"\n' +
       'wget -O /etc/apk/keys/kenzo-oss.pem "' + keyUrl + '"\n' +
-      'grep -q "$FEED" /etc/apk/repositories.d/customfeeds.list || \\\n' +
-      '  echo "@kenzo $FEED" >> /etc/apk/repositories.d/customfeeds.list\n' +
+      'echo "' + feedUrl + '" > /etc/apk/repositories.d/kenzo.list\n' +
       'apk update';
 
     const navIndex = document.getElementById("nav-index");
@@ -572,8 +570,8 @@
   document.getElementById("batch-copy").addEventListener("click", (e) => {
     const names = new Set();
     for (const p of state.selected.values()) {
-      names.add(p.name + "@kenzo");
-      if (p.i18n_name) names.add(p.i18n_name + "@kenzo");
+      names.add(p.name);
+      if (p.i18n_name) names.add(p.i18n_name);
     }
     copyText("apk add " + Array.from(names).join(" "), e.currentTarget, "复制命令");
   });

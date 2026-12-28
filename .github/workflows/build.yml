@@ -26,7 +26,7 @@ on:
         default: ""
         type: string
       build_mode:
-        description: "auto (git-diff incremental when possible) / full / incremental"
+        description: "auto (git-diff incremental) / full / incremental / pages_only"
         required: true
         default: "auto"
         type: choice
@@ -34,11 +34,17 @@ on:
           - auto
           - full
           - incremental
+          - pages_only
       only_pkgs:
         description: "Space-separated kenzo package dirs for manual incremental rebuild (e.g. luci-app-lucky lucky)"
         required: false
         default: ""
         type: string
+      include_rust:
+        description: "Also attempt Rust/LLVM-heavy quickfile & luci-app-quickfile (slow)"
+        required: false
+        default: false
+        type: boolean
       force_rebuild:
         description: "Force rebuild even if upstream commits are unchanged"
         required: false
@@ -141,6 +147,17 @@ jobs:
               if res.returncode != 0:
                   return None
               return json.loads(res.stdout)
+
+          # Pages-only redeploy (skip all compilation jobs)
+          if req_mode == "pages_only":
+              print(json.dumps({
+                  "should_build": "true",
+                  "build_mode": "pages_only",
+                  "changed_pkgs": "",
+                  "removed_pkgs": "",
+                  "reason": "pages_only static web redeploy requested",
+              }))
+              raise SystemExit(0)
 
           # Explicit manual incremental with package list
           if only_pkgs.strip():
@@ -322,7 +339,7 @@ jobs:
   build:
     name: Build (${{ matrix.arch }})
     needs: check
-    if: needs.check.outputs.should_build == 'true'
+    if: needs.check.outputs.should_build == 'true' && needs.check.outputs.build_mode != 'pages_only'
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     strategy:
@@ -420,6 +437,7 @@ jobs:
       - name: Compile packages in Debian 12 SDK container (${{ steps.base.outputs.effective_mode }})
         env:
           EFFECTIVE_MODE: ${{ steps.base.outputs.effective_mode }}
+          INCLUDE_RUST: ${{ inputs.include_rust }}
           CHANGED_PKGS: ${{ needs.check.outputs.changed_pkgs }}
           REMOVED_PKGS: ${{ needs.check.outputs.removed_pkgs }}
           OPENWRT_RELEASE: ${{ needs.check.outputs.openwrt_release }}
@@ -441,6 +459,10 @@ jobs:
 
           INCREMENTAL_FLAG="0"
           ONLY_ARG=""
+          SKIP_ARG="quickfile luci-app-quickfile"
+          if [ "${INCLUDE_RUST:-false}" = "true" ]; then
+            SKIP_ARG=""
+          fi
           if [ "$EFFECTIVE_MODE" = "incremental" ]; then
             INCREMENTAL_FLAG="1"
             ONLY_ARG="$CHANGED_PKGS"
@@ -459,6 +481,7 @@ jobs:
             -e GITHUB_REPO="$GITHUB_REPO" \
             -e INCREMENTAL="$INCREMENTAL_FLAG" \
             -e ONLY_PKGS="$ONLY_ARG" \
+            -e SKIP_PACKAGES="$SKIP_ARG" \
             -e REMOVED_PKGS="$REMOVED_PKGS" \
             -e BUILD_JOBS="4" \
             -e PKG_TIMEOUT="900" \
@@ -591,7 +614,7 @@ jobs:
   publish:
     name: Deploy GitHub Pages
     needs: [check, build]
-    if: ${{ always() && needs.check.outputs.should_build == 'true' && (needs.build.result == 'success' || needs.build.result == 'failure') }}
+    if: ${{ always() && needs.check.outputs.should_build == 'true' && (needs.build.result == 'success' || needs.build.result == 'failure' || needs.check.outputs.build_mode == 'pages_only') }}
     runs-on: ubuntu-24.04
     environment:
       name: github-pages
@@ -606,9 +629,10 @@ jobs:
           PAGES_BASE: ${{ needs.check.outputs.pages_base }}
         run: |
           set -euo pipefail
-          rm -rf _site
+          rm -rf _site /tmp/live-catalog.json
           mkdir -p "_site/${OPENWRT_SERIES}"
           if LIVE_CAT="$(curl -fsSL --max-time 15 "${PAGES_BASE}/catalog.json" 2>/dev/null)"; then
+            printf '%s\n' "$LIVE_CAT" > /tmp/live-catalog.json
             echo "$LIVE_CAT" | jq -r '.arches[]?.arch' | while IFS= read -r a; do
               [ -n "$a" ] || continue
               mkdir -p "_site/${OPENWRT_SERIES}/${a}/logs"
@@ -626,6 +650,7 @@ jobs:
           fi
 
       - name: Download newly built metadata artifacts
+        if: needs.check.outputs.build_mode != 'pages_only'
         uses: actions/download-artifact@v4
         with:
           pattern: meta-*
@@ -633,6 +658,7 @@ jobs:
 
       - name: Assemble GitHub Pages site
         env:
+          BUILD_MODE: ${{ needs.check.outputs.build_mode }}
           OPENWRT_RELEASE: ${{ needs.check.outputs.openwrt_release }}
           OPENWRT_SERIES: ${{ needs.check.outputs.openwrt_series }}
           KENZO_COMMIT: ${{ needs.check.outputs.kenzo_commit }}
@@ -676,6 +702,13 @@ jobs:
           fi
 
           BUILT_AT="$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M CST')"
+          if [ "${BUILD_MODE:-}" = "pages_only" ] && [ -s /tmp/live-catalog.json ]; then
+            OPENWRT_RELEASE="$(jq -r '.openwrt_release // empty' /tmp/live-catalog.json || echo "$OPENWRT_RELEASE")"
+            KENZO_COMMIT="$(jq -r '.kenzo_commit // empty' /tmp/live-catalog.json || echo "$KENZO_COMMIT")"
+            SMALL_COMMIT="$(jq -r '.small_commit // empty' /tmp/live-catalog.json || echo "$SMALL_COMMIT")"
+            GOLANG_COMMIT="$(jq -r '.golang_commit // empty' /tmp/live-catalog.json || echo "$GOLANG_COMMIT")"
+            BUILT_AT="$(jq -r '.built_at // empty' /tmp/live-catalog.json || echo "$BUILT_AT")"
+          fi
           python3 scripts/build-catalog.py \
             --site-dir _site \
             --targets-file targets.json \
