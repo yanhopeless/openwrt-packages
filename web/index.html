@@ -5,7 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>OpenWrt APK</title>
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
-  <link rel="stylesheet" href="style.css?v=6">
+  <script>
+    try {
+      var t = localStorage.getItem("openwrt-oss-theme");
+      if (t === "dark" || t === "light") document.documentElement.setAttribute("data-theme", t);
+    } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="style.css?v=7">
 </head>
 <body>
   <a class="skip-link" href="#main-content">跳到正文</a>
@@ -25,7 +31,7 @@
           aria-controls="feed-drawer"
         >软件源</button>
         <a class="nav-link" href="https://github.com/yanhopeless/openwrt-packages" target="_blank" rel="noopener">GitHub</a>
-        <button type="button" class="theme-toggle" id="theme-toggle" aria-label="切换深浅色">深色</button>
+        <button type="button" class="theme-toggle" id="theme-toggle" aria-label="切换主题（当前跟随系统）">自动</button>
       </nav>
     </div>
   </header>
@@ -212,6 +218,6 @@
 
   <div class="sr-only" id="sr-announce" aria-live="polite" aria-atomic="true"></div>
 
-  <script src="app.js?v=6"></script>
+  <script src="app.js?v=7"></script>
 </body>
 </html>

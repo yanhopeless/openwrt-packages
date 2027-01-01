@@ -41,22 +41,64 @@
     });
   }
 
-  function resolveTheme() {
-    const saved = localStorage.getItem("openwrt-oss-theme");
-    if (saved === "dark" || saved === "light") return saved;
-    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  const colorSchemeMedia = window.matchMedia("(prefers-color-scheme: dark)");
+
+  function getSavedThemePref() {
+    try {
+      const saved = localStorage.getItem("openwrt-oss-theme");
+      if (saved === "dark" || saved === "light") return saved;
+    } catch (e) {}
+    return "auto";
   }
 
-  function applyTheme(theme) {
-    root.setAttribute("data-theme", theme);
-    toggleBtn.textContent = theme === "dark" ? "浅色" : "深色";
+  function applyThemePref(pref) {
+    const sysDark = colorSchemeMedia.matches;
+    if (pref === "dark" || pref === "light") {
+      root.setAttribute("data-theme", pref);
+      const label = pref === "dark" ? "深色" : "浅色";
+      toggleBtn.textContent = label;
+      toggleBtn.title = "当前：" + label + "主题（点击切换）";
+      toggleBtn.setAttribute("aria-label", "主题：" + label + "，点击切换");
+    } else {
+      root.removeAttribute("data-theme");
+      const effective = sysDark ? "深色" : "浅色";
+      toggleBtn.textContent = "自动";
+      toggleBtn.title = "当前：跟随系统（" + effective + "），点击切换";
+      toggleBtn.setAttribute("aria-label", "主题：跟随系统（当前" + effective + "），点击切换");
+    }
   }
 
-  applyTheme(resolveTheme());
+  let themePref = getSavedThemePref();
+  applyThemePref(themePref);
+
+  const onSystemThemeChange = () => {
+    if (themePref === "auto") applyThemePref("auto");
+  };
+  if (typeof colorSchemeMedia.addEventListener === "function") {
+    colorSchemeMedia.addEventListener("change", onSystemThemeChange);
+  } else if (typeof colorSchemeMedia.addListener === "function") {
+    colorSchemeMedia.addListener(onSystemThemeChange);
+  }
+
   toggleBtn.addEventListener("click", () => {
-    const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
-    localStorage.setItem("openwrt-oss-theme", next);
-    applyTheme(next);
+    const sysDark = colorSchemeMedia.matches;
+    const opposite = sysDark ? "light" : "dark";
+    const sameAsSys = sysDark ? "dark" : "light";
+    if (themePref === "auto") themePref = opposite;
+    else if (themePref === opposite) themePref = sameAsSys;
+    else themePref = "auto";
+
+    try {
+      if (themePref === "auto") localStorage.removeItem("openwrt-oss-theme");
+      else localStorage.setItem("openwrt-oss-theme", themePref);
+    } catch (e) {}
+
+    applyThemePref(themePref);
+    const spoken =
+      themePref === "auto"
+        ? "主题已切换为跟随系统"
+        : "主题已切换为" + (themePref === "dark" ? "深色" : "浅色");
+    announce(spoken);
   });
 
   function syncScrollState() {
