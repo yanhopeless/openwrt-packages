@@ -265,7 +265,10 @@ for line in lines:
         kept = [
             t
             for t in tokens
-            if "/host/compile" in t or "/feeds/kenzo/" in t or "/feeds/small/" in t
+            if "/host/compile" in t
+            or "/toolchain/compile" in t
+            or "/feeds/kenzo/" in t
+            or "/feeds/small/" in t
         ]
         pruned_pkgs.append(pkg_name)
         if kept:
@@ -285,6 +288,19 @@ PYEOF
       sed -i 's|\./scripts/package-metadata\.pl mk tmp/\.packageinfo > tmp/\.packagedeps|{ [ -f tmp/.packagedeps.pruned ] \&\& cp -f tmp/.packagedeps.pruned tmp/.packagedeps \|\| ./scripts/package-metadata.pl mk tmp/.packageinfo > tmp/.packagedeps; }|' include/toplevel.mk
       log "Locked pruned tmp/.packagedeps against SDK prepare-tmpinfo regeneration."
     fi
+  fi
+
+  # Pre-build toolchain once (~2s in SDK) so staging_dir/pkginfo has libc.so / libgcc_s.so.1 provides for Go/C packages
+  if [ -d package/libs/toolchain ]; then
+    log "Pre-building toolchain (libc/libgcc provides)..."
+    make package/libs/toolchain/compile -j"${BUILD_JOBS}" V=s > /staging/logs/_toolchain.log 2>&1 \
+      && rm -f /staging/logs/_toolchain.log \
+      || log "WARN: package/libs/toolchain pre-build failed (see logs/_toolchain.log); continuing."
+  elif [ -d package/feeds/base/toolchain ]; then
+    log "Pre-building base/toolchain (libc/libgcc provides)..."
+    make package/feeds/base/toolchain/compile -j"${BUILD_JOBS}" V=s > /staging/logs/_toolchain.log 2>&1 \
+      && rm -f /staging/logs/_toolchain.log \
+      || log "WARN: package/feeds/base/toolchain pre-build failed (see logs/_toolchain.log); continuing."
   fi
 
   # Pre-build luci-base/host (po2lmo) once (~3s) so all LuCI packages can compile .po -> .lmo
@@ -317,13 +333,23 @@ PYEOF
     local target_pkg="$1"
     [ -f tmp/.packagedeps.full ] || return 0
     grep -Fxq "$target_pkg" tmp/.pruned_kenzo_pkgs 2>/dev/null || return 0
-    local orig_lines
-    orig_lines="$(grep -E "^\$\(curdir\)/feeds/kenzo/${target_pkg}/compile[[:space:]]*\+=" tmp/.packagedeps.full || true)"
-    if [ -n "$orig_lines" ]; then
-      grep -vE "^\$\(curdir\)/feeds/kenzo/${target_pkg}/compile[[:space:]]*\+=" tmp/.packagedeps > tmp/.packagedeps.tmp || true
-      printf '%s\n' "$orig_lines" >> tmp/.packagedeps.tmp
-      mv -f tmp/.packagedeps.tmp tmp/.packagedeps
-      cp -f tmp/.packagedeps tmp/.packagedeps.pruned
+    if python3 - "$target_pkg" <<'PYEOF'
+import re, sys
+from pathlib import Path
+
+pkg = sys.argv[1]
+pat = re.compile(r"^\$\(curdir\)/feeds/kenzo/" + re.escape(pkg) + r"/compile\s*\+=")
+full_lines = Path("tmp/.packagedeps.full").read_text(encoding="utf-8", errors="replace").splitlines()
+orig = [l for l in full_lines if pat.match(l)]
+if not orig:
+    raise SystemExit(1)
+cur_lines = Path("tmp/.packagedeps").read_text(encoding="utf-8", errors="replace").splitlines()
+kept = [l for l in cur_lines if not pat.match(l)]
+merged = "\n".join(kept + orig) + "\n"
+Path("tmp/.packagedeps").write_text(merged, encoding="utf-8")
+Path("tmp/.packagedeps.pruned").write_text(merged, encoding="utf-8")
+PYEOF
+    then
       touch tmp/.packagedeps tmp/.packagedeps.pruned
       log "  Restored full DEPENDS for ${target_pkg} before retry."
     fi
