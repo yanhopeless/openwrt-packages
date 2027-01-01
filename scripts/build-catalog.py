@@ -36,6 +36,9 @@ def main() -> None:
                     "target": m.get("target", ""),
                     "release": m.get("openwrt_release", args.release),
                     "series": m.get("openwrt_series", args.series),
+                    "kenzo_commit": m.get("kenzo_commit", ""),
+                    "small_commit": m.get("small_commit", ""),
+                    "golang_commit": m.get("golang_commit", ""),
                     "package_count": m.get("package_count", 0),
                     "failed_count": m.get("failed_count", 0),
                     "total_bytes": m.get("total_bytes", 0),
@@ -48,14 +51,25 @@ def main() -> None:
 
     arches.sort(key=lambda item: (order_map.get(item["arch"], 999), item["arch"]))
 
+    target_kenzo = args.kenzo_commit[:12]
+    target_golang = args.golang_commit[:12]
+    synced_arch_count = sum(
+        1
+        for a in arches
+        if a.get("release") == args.release
+        and (not target_kenzo or a.get("kenzo_commit") == target_kenzo)
+        and (not target_golang or a.get("golang_commit") == target_golang)
+    )
+
     catalog = {
         "openwrt_release": args.release,
         "openwrt_series": args.series,
-        "kenzo_commit": args.kenzo_commit[:12],
+        "kenzo_commit": target_kenzo,
         "small_commit": args.small_commit[:12],
-        "golang_commit": args.golang_commit[:12],
+        "golang_commit": target_golang,
         "built_at": args.built_at,
         "arch_count": len(arches),
+        "synced_arch_count": synced_arch_count,
         "default_arch": arches[0]["arch"] if arches else "aarch64_cortex-a53",
         "arches": arches,
     }

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>OpenWrt APK</title>
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
-  <link rel="stylesheet" href="style.css?v=5">
+  <link rel="stylesheet" href="style.css?v=6">
 </head>
 <body>
   <a class="skip-link" href="#main-content">跳到正文</a>
@@ -61,13 +61,21 @@
                   id="arch-search"
                   class="arch-search"
                   type="search"
+                  role="combobox"
+                  aria-autocomplete="list"
+                  aria-expanded="true"
+                  aria-controls="arch-listbox"
+                  aria-activedescendant=""
                   placeholder="筛选架构或平台，如 filogic / x86 / mt7621"
                   autocomplete="off"
                   spellcheck="false"
                 >
                 <div class="arch-hint">
-                  <span>查本机架构：<code>grep DISTRIB_ARCH /etc/openwrt_release</code></span>
-                  <button type="button" class="arch-hint-copy" id="copy-print-arch">复制</button>
+                  <div class="arch-hint-top">
+                    <span>查询路由器本机架构</span>
+                    <button type="button" class="arch-hint-copy" id="copy-print-arch">复制命令</button>
+                  </div>
+                  <code class="arch-hint-cmd">grep DISTRIB_ARCH /etc/openwrt_release</code>
                 </div>
                 <div class="arch-quick hidden" id="arch-quick" aria-label="常用架构"></div>
               </div>
@@ -112,8 +120,8 @@
         </p>
         <div class="feed-files" aria-label="签名与校验文件">
           <a class="file-link" href="public-key.pem" download="openwrt-packages.pem">ECDSA 公钥</a>
-          <a class="file-link" id="feed-index-link" href="public-key.pem" download="packages.adb">packages.adb</a>
-          <a class="file-link" id="feed-sha-link" href="public-key.pem" target="_blank" rel="noopener">sha256sums</a>
+          <a class="file-link is-disabled" id="feed-index-link" aria-disabled="true" download="packages.adb">packages.adb</a>
+          <a class="file-link is-disabled" id="feed-sha-link" aria-disabled="true" target="_blank" rel="noopener">sha256sums</a>
         </div>
       </div>
     </section>
@@ -196,7 +204,7 @@
         <span class="footer-sep" aria-hidden="true">·</span>
         <a href="public-key.pem" download="openwrt-packages.pem">ECDSA 公钥</a>
         <span class="footer-sep" aria-hidden="true">·</span>
-        <a id="footer-sha-link" href="public-key.pem" target="_blank" rel="noopener">校验文件</a>
+        <a class="is-disabled" id="footer-sha-link" aria-disabled="true" target="_blank" rel="noopener">校验文件</a>
       </div>
       <span id="footer-commit">GitHub Actions</span>
     </div>
@@ -204,6 +212,6 @@
 
   <div class="sr-only" id="sr-announce" aria-live="polite" aria-atomic="true"></div>
 
-  <script src="app.js?v=5"></script>
+  <script src="app.js?v=6"></script>
 </body>
 </html>

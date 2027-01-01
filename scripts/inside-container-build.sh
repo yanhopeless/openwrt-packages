@@ -278,7 +278,13 @@ deps_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
 pruned_list_path.write_text("\n".join(sorted(set(pruned_pkgs))) + "\n", encoding="utf-8")
 print(f"[deps] Pruned official runtime DEPENDS for {len(set(pruned_pkgs))} pure LuCI/Go/script packages.")
 PYEOF
-    touch tmp/.packagedeps
+    cp -f tmp/.packagedeps tmp/.packagedeps.pruned
+    touch tmp/.packagedeps tmp/.packagedeps.pruned
+    # Prevent OpenWrt SDK's prepare-tmpinfo (run on every make invocation) from overwriting pruned tmp/.packagedeps
+    if [ -f include/toplevel.mk ] && grep -q 'package-metadata\.pl mk tmp/\.packageinfo > tmp/\.packagedeps' include/toplevel.mk; then
+      sed -i 's|\./scripts/package-metadata\.pl mk tmp/\.packageinfo > tmp/\.packagedeps|{ [ -f tmp/.packagedeps.pruned ] \&\& cp -f tmp/.packagedeps.pruned tmp/.packagedeps \|\| ./scripts/package-metadata.pl mk tmp/.packageinfo > tmp/.packagedeps; }|' include/toplevel.mk
+      log "Locked pruned tmp/.packagedeps against SDK prepare-tmpinfo regeneration."
+    fi
   fi
 
   # Pre-build luci-base/host (po2lmo) once (~3s) so all LuCI packages can compile .po -> .lmo
@@ -311,13 +317,14 @@ PYEOF
     local target_pkg="$1"
     [ -f tmp/.packagedeps.full ] || return 0
     grep -Fxq "$target_pkg" tmp/.pruned_kenzo_pkgs 2>/dev/null || return 0
-    local orig_line
-    orig_line="$(grep -E "^\$\(curdir\)/feeds/kenzo/${target_pkg}/compile[[:space:]]*\+=" tmp/.packagedeps.full | head -n1 || true)"
-    if [ -n "$orig_line" ]; then
+    local orig_lines
+    orig_lines="$(grep -E "^\$\(curdir\)/feeds/kenzo/${target_pkg}/compile[[:space:]]*\+=" tmp/.packagedeps.full || true)"
+    if [ -n "$orig_lines" ]; then
       grep -vE "^\$\(curdir\)/feeds/kenzo/${target_pkg}/compile[[:space:]]*\+=" tmp/.packagedeps > tmp/.packagedeps.tmp || true
-      printf '%s\n' "$orig_line" >> tmp/.packagedeps.tmp
+      printf '%s\n' "$orig_lines" >> tmp/.packagedeps.tmp
       mv -f tmp/.packagedeps.tmp tmp/.packagedeps
-      touch tmp/.packagedeps
+      cp -f tmp/.packagedeps tmp/.packagedeps.pruned
+      touch tmp/.packagedeps tmp/.packagedeps.pruned
       log "  Restored full DEPENDS for ${target_pkg} before retry."
     fi
   }

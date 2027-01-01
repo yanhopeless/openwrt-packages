@@ -128,12 +128,25 @@ jobs:
             echo "No live catalog.json found yet; will perform initial full build."
           fi
 
-          export LIVE_JSON
-          DECISION_JSON="$(python3 - "$RELEASE" "$KENZO_REV" "$GOLANG_REV" "$REQ_MODE" "$INPUT_ONLY_PKGS" "${INPUT_FORCE:-false}" "$EVENT_NAME" <<'PYEOF'
-          import json, os, subprocess, sys
+          export LIVE_JSON PAGES_BASE
+          DECISION_JSON="$(python3 - "$RELEASE" "$SERIES" "$KENZO_REV" "$GOLANG_REV" "$REQ_MODE" "$INPUT_ONLY_PKGS" "${INPUT_FORCE:-false}" "$EVENT_NAME" "$SCOPE" "$INPUT_CUSTOM" <<'PYEOF'
+          import concurrent.futures, json, os, subprocess, sys, urllib.request
+          from pathlib import Path
 
-          release, kenzo_rev, golang_rev, req_mode, only_pkgs, force_raw, event_name = sys.argv[1:8]
+          (
+              release,
+              series,
+              kenzo_rev,
+              golang_rev,
+              req_mode,
+              only_pkgs,
+              force_raw,
+              event_name,
+              scope,
+              custom_raw,
+          ) = sys.argv[1:11]
           force = force_raw.lower() == "true"
+          pages_base = os.environ.get("PAGES_BASE", "").rstrip("/")
           live_raw = os.environ.get("LIVE_JSON", "")
           live = {}
           if live_raw.strip():
@@ -142,170 +155,7 @@ jobs:
               except Exception:
                   live = {}
 
-          def gh_json(endpoint):
-              res = subprocess.run(["gh", "api", endpoint], capture_output=True, text=True)
-              if res.returncode != 0:
-                  return None
-              return json.loads(res.stdout)
-
-          # Pages-only redeploy (skip all compilation jobs)
-          if req_mode == "pages_only":
-              print(json.dumps({
-                  "should_build": "true",
-                  "build_mode": "pages_only",
-                  "changed_pkgs": "",
-                  "removed_pkgs": "",
-                  "reason": "pages_only static web redeploy requested",
-              }))
-              raise SystemExit(0)
-
-          # Explicit manual incremental with package list
-          if only_pkgs.strip():
-              print(json.dumps({
-                  "should_build": "true",
-                  "build_mode": "incremental",
-                  "changed_pkgs": " ".join(only_pkgs.split()),
-                  "removed_pkgs": "",
-                  "reason": "manual only_pkgs specified",
-              }))
-              raise SystemExit(0)
-
-          if req_mode == "full":
-              print(json.dumps({
-                  "should_build": "true",
-                  "build_mode": "full",
-                  "changed_pkgs": "",
-                  "removed_pkgs": "",
-                  "reason": "manual full build requested",
-              }))
-              raise SystemExit(0)
-
-          live_release = live.get("openwrt_release", "")
-          live_kenzo = live.get("kenzo_commit", "")
-          live_golang = live.get("golang_commit", "")
-
-          # No previous catalog, or OpenWrt/Golang upgraded -> full build
-          if not live_kenzo or live_release != release or live_golang != golang_rev[:12]:
-              print(json.dumps({
-                  "should_build": "true",
-                  "build_mode": "full",
-                  "changed_pkgs": "",
-                  "removed_pkgs": "",
-                  "reason": f"base changed (live={live_release}/{live_golang} -> cur={release}/{golang_rev[:12]})",
-              }))
-              raise SystemExit(0)
-
-          # Upstream openwrt-packages commit unchanged
-          if live_kenzo == kenzo_rev[:12]:
-              if event_name == "schedule" and not force:
-                  print(json.dumps({
-                      "should_build": "false",
-                      "build_mode": "incremental",
-                      "changed_pkgs": "",
-                      "removed_pkgs": "",
-                      "reason": "upstream openwrt-packages unchanged",
-                  }))
-              else:
-                  print(json.dumps({
-                      "should_build": "true",
-                      "build_mode": "full",
-                      "changed_pkgs": "",
-                      "removed_pkgs": "",
-                      "reason": "forced rebuild with unchanged upstream",
-                  }))
-              raise SystemExit(0)
-
-          # Compute exact changed/removed package directories between live_kenzo and kenzo_rev
-          cmp_data = gh_json(f"repos/kenzok8/openwrt-packages/compare/{live_kenzo}...{kenzo_rev}")
-          tree_data = gh_json(f"repos/kenzok8/openwrt-packages/git/trees/{kenzo_rev}?recursive=1")
-
-          if not cmp_data or not tree_data or len(cmp_data.get("files", [])) >= 295:
-              print(json.dumps({
-                  "should_build": "true",
-                  "build_mode": "full",
-                  "changed_pkgs": "",
-                  "removed_pkgs": "",
-                  "reason": "compare unavailable or too large; falling back to full build",
-              }))
-              raise SystemExit(0)
-
-          # Top-level dirs that currently contain a Makefile
-          valid_pkg_dirs = set()
-          for entry in tree_data.get("tree", []):
-              parts = entry.get("path", "").split("/")
-              if len(parts) == 2 and parts[1] == "Makefile" and not parts[0].startswith("."):
-                  valid_pkg_dirs.add(parts[0])
-
-          touched_dirs = {}
-          for f in cmp_data.get("files", []):
-              path = f.get("filename", "")
-              if "/" not in path:
-                  continue
-              top = path.split("/", 1)[0]
-              if top.startswith("."):
-                  continue
-              touched_dirs.setdefault(top, set()).add(f.get("status", "modified"))
-
-          changed = sorted(d for d in touched_dirs if d in valid_pkg_dirs)
-          removed = sorted(d for d, statuses in touched_dirs.items() if d not in valid_pkg_dirs and statuses == {"removed"})
-
-          if not changed and not removed:
-              if event_name == "schedule" and not force:
-                  print(json.dumps({
-                      "should_build": "false",
-                      "build_mode": "incremental",
-                      "changed_pkgs": "",
-                      "removed_pkgs": "",
-                      "reason": "only non-package files changed (e.g. index.html / README)",
-                  }))
-              else:
-                  print(json.dumps({
-                      "should_build": "true",
-                      "build_mode": "full",
-                      "changed_pkgs": "",
-                      "removed_pkgs": "",
-                      "reason": "forced rebuild; no package dirs changed",
-                  }))
-              raise SystemExit(0)
-
-          if len(changed) > 20 and req_mode != "incremental":
-              print(json.dumps({
-                  "should_build": "true",
-                  "build_mode": "full",
-                  "changed_pkgs": "",
-                  "removed_pkgs": "",
-                  "reason": f"{len(changed)} package dirs changed (>20); doing full rebuild",
-              }))
-              raise SystemExit(0)
-
-          print(json.dumps({
-              "should_build": "true",
-              "build_mode": "incremental",
-              "changed_pkgs": " ".join(changed),
-              "removed_pkgs": " ".join(removed),
-              "reason": f"incremental diff: changed={len(changed)}, removed={len(removed)}",
-          }))
-          PYEOF
-          )"
-
-          SHOULD_BUILD="$(echo "$DECISION_JSON" | jq -r '.should_build')"
-          BUILD_MODE="$(echo "$DECISION_JSON" | jq -r '.build_mode')"
-          CHANGED_PKGS="$(echo "$DECISION_JSON" | jq -r '.changed_pkgs')"
-          REMOVED_PKGS="$(echo "$DECISION_JSON" | jq -r '.removed_pkgs')"
-          REASON="$(echo "$DECISION_JSON" | jq -r '.reason')"
-
-          echo "Decision: should_build=${SHOULD_BUILD} mode=${BUILD_MODE} (${REASON})"
-          [ -n "$CHANGED_PKGS" ] && echo "Changed packages: ${CHANGED_PKGS}"
-          [ -n "$REMOVED_PKGS" ] && echo "Removed packages: ${REMOVED_PKGS}"
-
-          MATRIX="$(python3 - "$SCOPE" "$INPUT_CUSTOM" <<'PYEOF'
-          import json, sys
-          from pathlib import Path
-
-          scope = sys.argv[1]
-          custom_raw = sys.argv[2]
           targets = json.loads(Path("targets.json").read_text(encoding="utf-8"))
-
           if scope == "popular":
               selected = [t for t in targets if t.get("tier") == "popular"]
           elif scope == "custom" and custom_raw.strip():
@@ -317,10 +167,218 @@ jobs:
           if not selected:
               raise SystemExit(f"No matching architectures for scope={scope} custom={custom_raw}")
 
-          print(json.dumps({"include": selected}, separators=(",", ":")))
+          def gh_json(endpoint):
+              res = subprocess.run(["gh", "api", endpoint], capture_output=True, text=True)
+              if res.returncode != 0:
+                  return None
+              return json.loads(res.stdout)
+
+          def make_entry(t, mode, changed="", removed=""):
+              item = dict(t)
+              item["build_mode"] = mode
+              item["changed_pkgs"] = changed
+              item["removed_pkgs"] = removed
+              return item
+
+          # Pages-only redeploy (skip all compilation jobs)
+          if req_mode == "pages_only":
+              print(json.dumps({
+                  "should_build": "true",
+                  "build_mode": "pages_only",
+                  "changed_pkgs": "",
+                  "removed_pkgs": "",
+                  "reason": "pages_only static web redeploy requested",
+                  "matrix": {"include": []},
+              }))
+              raise SystemExit(0)
+
+          # Explicit manual incremental with package list
+          if only_pkgs.strip():
+              norm_pkgs = " ".join(only_pkgs.split())
+              entries = [make_entry(t, "incremental", norm_pkgs, "") for t in selected]
+              print(json.dumps({
+                  "should_build": "true",
+                  "build_mode": "incremental",
+                  "changed_pkgs": norm_pkgs,
+                  "removed_pkgs": "",
+                  "reason": f"manual only_pkgs specified ({len(entries)} arches)",
+                  "matrix": {"include": entries},
+              }))
+              raise SystemExit(0)
+
+          if req_mode == "full":
+              entries = [make_entry(t, "full") for t in selected]
+              print(json.dumps({
+                  "should_build": "true",
+                  "build_mode": "full",
+                  "changed_pkgs": "",
+                  "removed_pkgs": "",
+                  "reason": f"manual full build requested ({len(entries)} arches)",
+                  "matrix": {"include": entries},
+              }))
+              raise SystemExit(0)
+
+          # Build per-arch state map from live catalog.json (falling back to per-arch manifest.json when older catalog lacks per-arch commits)
+          live_arches = {a["arch"]: a for a in live.get("arches", []) if a.get("arch")}
+          missing_commit_arches = [
+              t["arch"] for t in selected
+              if t["arch"] in live_arches and not live_arches[t["arch"]].get("kenzo_commit")
+          ]
+          if missing_commit_arches and pages_base:
+              def fetch_manifest_commits(arch):
+                  meta_path = live_arches[arch].get("meta_path") or f"{series}/{arch}"
+                  url = f"{pages_base}/{meta_path}/manifest.json"
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent": "openwrt-packages-ci"})
+                      with urllib.request.urlopen(req, timeout=12) as r:
+                          m = json.loads(r.read())
+                          return (arch, m.get("openwrt_release", ""), m.get("kenzo_commit", ""), m.get("golang_commit", ""))
+                  except Exception:
+                      return (arch, "", "", "")
+
+              with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+                  for arch, m_rel, m_kenzo, m_go in ex.map(fetch_manifest_commits, missing_commit_arches):
+                      if m_kenzo:
+                          live_arches[arch]["release"] = m_rel or live_arches[arch].get("release", "")
+                          live_arches[arch]["kenzo_commit"] = m_kenzo
+                          live_arches[arch]["golang_commit"] = m_go
+
+          cur_kenzo = kenzo_rev[:12]
+          cur_golang = golang_rev[:12]
+
+          # Lazily fetch upstream package tree & per-base-commit diff (cached per unique base commit)
+          valid_pkg_dirs = None
+          diff_cache = {}
+
+          def compute_diff(base_commit):
+              global valid_pkg_dirs
+              if base_commit in diff_cache:
+                  return diff_cache[base_commit]
+              if valid_pkg_dirs is None:
+                  tree_data = gh_json(f"repos/kenzok8/openwrt-packages/git/trees/{kenzo_rev}?recursive=1")
+                  if not tree_data:
+                      valid_pkg_dirs = set()
+                  else:
+                      valid_pkg_dirs = {
+                          entry["path"].split("/")[0]
+                          for entry in tree_data.get("tree", [])
+                          if len(entry.get("path", "").split("/")) == 2
+                          and entry["path"].endswith("/Makefile")
+                          and not entry["path"].startswith(".")
+                      }
+              cmp_data = gh_json(f"repos/kenzok8/openwrt-packages/compare/{base_commit}...{kenzo_rev}")
+              if not cmp_data or not valid_pkg_dirs or len(cmp_data.get("files", [])) >= 295:
+                  diff_cache[base_commit] = ("full", [], [])
+                  return diff_cache[base_commit]
+
+              touched_dirs = {}
+              for f in cmp_data.get("files", []):
+                  path = f.get("filename", "")
+                  if "/" not in path:
+                      continue
+                  top = path.split("/", 1)[0]
+                  if top.startswith("."):
+                      continue
+                  touched_dirs.setdefault(top, set()).add(f.get("status", "modified"))
+
+              changed = sorted(d for d in touched_dirs if d in valid_pkg_dirs)
+              removed = sorted(d for d, statuses in touched_dirs.items() if d not in valid_pkg_dirs and statuses == {"removed"})
+
+              if not changed and not removed:
+                  diff_cache[base_commit] = ("noop", [], [])
+              elif len(changed) > 20 and req_mode != "incremental":
+                  diff_cache[base_commit] = ("full", [], [])
+              else:
+                  diff_cache[base_commit] = ("incremental", changed, removed)
+              return diff_cache[base_commit]
+
+          entries = []
+          all_changed = set()
+          all_removed = set()
+          skipped_synced = 0
+          catchup_count = 0
+          live_top_kenzo = live.get("kenzo_commit", "")
+
+          for t in selected:
+              arch = t["arch"]
+              info = live_arches.get(arch, {})
+              a_rel = info.get("release") or live.get("openwrt_release", "")
+              a_kenzo = info.get("kenzo_commit", "")
+              a_go = info.get("golang_commit") or live.get("golang_commit", "")
+
+              if not a_kenzo or a_rel != release or a_go != cur_golang:
+                  entries.append(make_entry(t, "full"))
+                  continue
+
+              if a_kenzo == cur_kenzo:
+                  if event_name == "schedule" or not force:
+                      skipped_synced += 1
+                      continue
+                  entries.append(make_entry(t, "full"))
+                  continue
+
+              mode, changed, removed = compute_diff(a_kenzo)
+              if mode == "noop":
+                  if event_name == "schedule" or not force:
+                      skipped_synced += 1
+                      continue
+                  entries.append(make_entry(t, "full"))
+                  continue
+
+              if a_kenzo != live_top_kenzo:
+                  catchup_count += 1
+
+              if mode == "full":
+                  entries.append(make_entry(t, "full"))
+              else:
+                  all_changed.update(changed)
+                  all_removed.update(removed)
+                  entries.append(make_entry(t, "incremental", " ".join(changed), " ".join(removed)))
+
+          if not entries:
+              print(json.dumps({
+                  "should_build": "false",
+                  "build_mode": "incremental",
+                  "changed_pkgs": "",
+                  "removed_pkgs": "",
+                  "reason": f"all {skipped_synced} selected arches already synced at {cur_kenzo} (or only non-package files changed)",
+                  "matrix": {"include": []},
+              }))
+              raise SystemExit(0)
+
+          modes = {e["build_mode"] for e in entries}
+          summary_mode = next(iter(modes)) if len(modes) == 1 else "mixed"
+          reason_parts = [f"{len(entries)}/{len(selected)} arch(es) queued ({summary_mode})"]
+          if skipped_synced:
+              reason_parts.append(f"{skipped_synced} already synced")
+          if catchup_count:
+              reason_parts.append(f"{catchup_count} lagging catch-up")
+          if all_changed:
+              reason_parts.append(f"changed={len(all_changed)}")
+          if all_removed:
+              reason_parts.append(f"removed={len(all_removed)}")
+
+          print(json.dumps({
+              "should_build": "true",
+              "build_mode": summary_mode,
+              "changed_pkgs": " ".join(sorted(all_changed)),
+              "removed_pkgs": " ".join(sorted(all_removed)),
+              "reason": "; ".join(reason_parts),
+              "matrix": {"include": entries},
+          }, separators=(",", ":")))
           PYEOF
           )"
 
+          SHOULD_BUILD="$(echo "$DECISION_JSON" | jq -r '.should_build')"
+          BUILD_MODE="$(echo "$DECISION_JSON" | jq -r '.build_mode')"
+          CHANGED_PKGS="$(echo "$DECISION_JSON" | jq -r '.changed_pkgs')"
+          REMOVED_PKGS="$(echo "$DECISION_JSON" | jq -r '.removed_pkgs')"
+          REASON="$(echo "$DECISION_JSON" | jq -r '.reason')"
+          MATRIX="$(echo "$DECISION_JSON" | jq -c '.matrix')"
+
+          echo "Decision: should_build=${SHOULD_BUILD} mode=${BUILD_MODE} (${REASON})"
+          [ -n "$CHANGED_PKGS" ] && echo "Changed packages (union): ${CHANGED_PKGS}"
+          [ -n "$REMOVED_PKGS" ] && echo "Removed packages (union): ${REMOVED_PKGS}"
           echo "Selected architectures: $(echo "$MATRIX" | jq '.include | length')"
           {
             echo "should_build=${SHOULD_BUILD}"
@@ -365,7 +423,7 @@ jobs:
         id: base
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILD_MODE: ${{ needs.check.outputs.build_mode }}
+          BUILD_MODE: ${{ matrix.build_mode }}
           OPENWRT_SERIES: ${{ needs.check.outputs.openwrt_series }}
           OPENWRT_ARCH: ${{ matrix.arch }}
         run: |
@@ -407,13 +465,134 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p cache/sdk
-          SDK_INDEX_URL="https://downloads.openwrt.org/releases/${RELEASE}/targets/${TARGET}/${SUBTARGET}/"
-          SDK_FILE="$(curl -fsSL --retry 3 "$SDK_INDEX_URL" | grep -oE "openwrt-sdk-${RELEASE}-${TARGET}-${SUBTARGET}_[^\"]+Linux-x86_64\.tar\.zst" | head -n1)"
-          [ -n "$SDK_FILE" ] || { echo "SDK tarball not found at ${SDK_INDEX_URL}" >&2; exit 1; }
-          curl -fSL --retry 3 -o "cache/sdk/${SDK_FILE}.part" "${SDK_INDEX_URL}${SDK_FILE}"
-          mv "cache/sdk/${SDK_FILE}.part" "cache/sdk/${SDK_FILE}"
+          REL_PATH="releases/${RELEASE}/targets/${TARGET}/${SUBTARGET}"
+
+          # Fetch authoritative sha256sums from official OpenWrt (with mirror fallback for index only)
+          SHA_SUMS=""
+          for idx_base in \
+            "https://downloads.openwrt.org" \
+            "https://downloads.cdn.openwrt.org" \
+            "https://ftp.halifax.rwth-aachen.de/openwrt"; do
+            if SHA_SUMS="$(curl -fsSL --http1.1 --connect-timeout 15 --max-time 30 --retry 3 --retry-all-errors "${idx_base}/${REL_PATH}/sha256sums" 2>/dev/null)" && [ -n "$SHA_SUMS" ]; then
+              echo "Loaded sha256sums from ${idx_base}/${REL_PATH}/sha256sums"
+              break
+            fi
+          done
+
+          SDK_LINE="$(printf '%s\n' "$SHA_SUMS" | grep -E "openwrt-sdk-${RELEASE}-${TARGET}-${SUBTARGET}_[^[:space:]]+Linux-x86_64\.tar\.zst$" | head -n1 || true)"
+          SDK_SHA256="$(printf '%s\n' "$SDK_LINE" | awk '{print $1}')"
+          SDK_FILE="$(printf '%s\n' "$SDK_LINE" | awk '{print $2}' | sed 's/^\*//')"
+
+          if [ -z "$SDK_FILE" ]; then
+            SDK_INDEX_URL="https://downloads.openwrt.org/${REL_PATH}/"
+            SDK_FILE="$(curl -fsSL --http1.1 --connect-timeout 15 --max-time 30 --retry 3 --retry-all-errors "$SDK_INDEX_URL" | grep -oE "openwrt-sdk-${RELEASE}-${TARGET}-${SUBTARGET}_[^\"]+Linux-x86_64\.tar\.zst" | head -n1)"
+          fi
+          [ -n "$SDK_FILE" ] || { echo "SDK tarball not found for ${REL_PATH}" >&2; exit 1; }
+
+          PART_PATH="cache/sdk/${SDK_FILE}.part"
+          FINAL_PATH="cache/sdk/${SDK_FILE}"
+
+          verify_sdk() {
+            if [ -n "$SDK_SHA256" ]; then
+              echo "${SDK_SHA256}  ${PART_PATH}" | sha256sum -c -
+            else
+              zstd -t "$PART_PATH"
+            fi
+          }
+
+          download_from_mirror() {
+            local base="$1"
+            local min_speed="$2"
+            local speed_time="$3"
+            local max_attempts="$4"
+            local url="${base}/${REL_PATH}/${SDK_FILE}"
+            local t0 rc http_code
+
+            # Quick HEAD check so missing targets (e.g. 404 on a partial mirror) fail in <2s
+            http_code="$(curl -sSI --http1.1 --connect-timeout 10 --max-time 15 -o /dev/null -w '%{http_code}' "$url" || echo "000")"
+            if [ "$http_code" != "200" ] && [ "$http_code" != "302" ] && [ "$http_code" != "301" ]; then
+              echo "Skip ${base} (HEAD HTTP ${http_code})"
+              return 1
+            fi
+
+            echo "Downloading ${SDK_FILE} from ${base} (min_speed=${min_speed}B/s, speed_time=${speed_time}s)..."
+            t0="$(date +%s)"
+            for attempt in $(seq 1 "$max_attempts"); do
+              rc=0
+              curl -fsSL --http1.1 \
+                --connect-timeout 15 \
+                --speed-limit "$min_speed" \
+                --speed-time "$speed_time" \
+                -C - \
+                -o "$PART_PATH" \
+                "$url" || rc=$?
+
+              if [ "$rc" -eq 0 ]; then
+                if verify_sdk; then
+                  echo "Verified ${SDK_FILE} from ${base} in $(( $(date +%s) - t0 ))s (attempt ${attempt}/${max_attempts})."
+                  return 0
+                fi
+                echo "WARN: SHA256 mismatch for ${SDK_FILE} from ${base}; discarding partial file."
+                rm -f "$PART_PATH"
+                return 1
+              fi
+
+              if [ "$rc" -eq 33 ] || [ "$rc" -eq 22 ]; then
+                if [ "$rc" -eq 33 ] && [ -f "$PART_PATH" ] && verify_sdk >/dev/null 2>&1; then
+                  echo "Verified already-complete ${SDK_FILE} on ${base}."
+                  return 0
+                fi
+                # Range error or HTTP 4xx/5xx: drop stale .part before retrying/switching
+                rm -f "$PART_PATH"
+                echo "WARN: ${base} returned curl exit ${rc} (attempt ${attempt}/${max_attempts}); switching mirror."
+                return 1
+              fi
+
+              echo "WARN: ${base} interrupted with curl exit ${rc} at $(stat -c%s "$PART_PATH" 2>/dev/null || echo 0) bytes (attempt ${attempt}/${max_attempts})..."
+              sleep $((attempt * 3))
+            done
+            return 1
+          }
+
+          # Pass 1: fast mirrors (abort stalls <200 KB/s within 30s so jobs never hang for 60m)
+          MIRRORS=(
+            "https://mirror.math.princeton.edu/pub/openwrt"
+            "https://ftp.halifax.rwth-aachen.de/openwrt"
+            "https://downloads.cdn.openwrt.org"
+            "https://downloads.openwrt.org"
+            "https://mirrors.tuna.tsinghua.edu.cn/openwrt"
+          )
+
+          DOWNLOADED=0
+          for m in "${MIRRORS[@]}"; do
+            if download_from_mirror "$m" 204800 30 3; then
+              DOWNLOADED=1
+              break
+            fi
+          done
+
+          # Pass 2: slow-but-resumable fallback if all fast mirrors were throttled
+          if [ "$DOWNLOADED" -eq 0 ]; then
+            echo "Fast mirror pass exhausted; entering slow resumable fallback..."
+            for m in \
+              "https://ftp.halifax.rwth-aachen.de/openwrt" \
+              "https://downloads.openwrt.org" \
+              "https://mirror.math.princeton.edu/pub/openwrt"; do
+              if download_from_mirror "$m" 32768 60 8; then
+                DOWNLOADED=1
+                break
+              fi
+            done
+          fi
+
+          if [ "$DOWNLOADED" -ne 1 ]; then
+            echo "ERROR: failed to download and verify ${SDK_FILE} from all mirrors." >&2
+            exit 1
+          fi
+
+          mv -f "$PART_PATH" "$FINAL_PATH"
           echo "sdk_file=${SDK_FILE}" >> "$GITHUB_OUTPUT"
-          ls -lh "cache/sdk/${SDK_FILE}"
+          ls -lh "$FINAL_PATH"
 
       - name: Prepare ECDSA signing key pair
         env:
@@ -438,8 +617,8 @@ jobs:
         env:
           EFFECTIVE_MODE: ${{ steps.base.outputs.effective_mode }}
           INCLUDE_RUST: ${{ inputs.include_rust }}
-          CHANGED_PKGS: ${{ needs.check.outputs.changed_pkgs }}
-          REMOVED_PKGS: ${{ needs.check.outputs.removed_pkgs }}
+          CHANGED_PKGS: ${{ matrix.changed_pkgs }}
+          REMOVED_PKGS: ${{ matrix.removed_pkgs }}
           OPENWRT_RELEASE: ${{ needs.check.outputs.openwrt_release }}
           OPENWRT_SERIES: ${{ needs.check.outputs.openwrt_series }}
           OPENWRT_TARGET: ${{ matrix.target }}
@@ -727,10 +906,12 @@ jobs:
             cp -f CNAME _site/CNAME
           fi
 
+          NEW_COUNT=0
           for d in downloaded/meta-*; do
             [ -d "$d" ] || continue
             arch="${d##*/meta-}"
             [ -s "${d}/manifest.json" ] || continue
+            NEW_COUNT="$((NEW_COUNT + 1))"
             dest="_site/${OPENWRT_SERIES}/${arch}"
             mkdir -p "${dest}/logs"
             # Preserve existing failure logs still referenced by incremental manifest
@@ -756,7 +937,7 @@ jobs:
           fi
 
           BUILT_AT="$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M CST')"
-          if [ "${BUILD_MODE:-}" = "pages_only" ] && [ -s /tmp/live-catalog.json ]; then
+          if { [ "${BUILD_MODE:-}" = "pages_only" ] || [ "$NEW_COUNT" -eq 0 ]; } && [ -s /tmp/live-catalog.json ]; then
             OPENWRT_RELEASE="$(jq -r '.openwrt_release // empty' /tmp/live-catalog.json || echo "$OPENWRT_RELEASE")"
             KENZO_COMMIT="$(jq -r '.kenzo_commit // empty' /tmp/live-catalog.json || echo "$KENZO_COMMIT")"
             SMALL_COMMIT="$(jq -r '.small_commit // empty' /tmp/live-catalog.json || echo "$SMALL_COMMIT")"
@@ -774,7 +955,7 @@ jobs:
             --built-at "$BUILT_AT"
 
           du -sh _site
-          jq '{openwrt_release, arch_count, built_at}' _site/catalog.json
+          jq '{openwrt_release, arch_count, synced_arch_count, built_at}' _site/catalog.json
 
       - name: Configure Pages
         uses: actions/configure-pages@v5

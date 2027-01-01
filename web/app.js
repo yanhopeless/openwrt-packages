@@ -121,13 +121,23 @@
     return "bin";
   }
 
+  const copyTimers = new WeakMap();
+
   function copyText(text, btn, idleLabel, announceLabel) {
+    if (!btn.dataset.idleLabel) {
+      btn.dataset.idleLabel = idleLabel || btn.textContent;
+    }
+    const baseLabel = btn.dataset.idleLabel;
     const done = () => {
+      const prevTimer = copyTimers.get(btn);
+      if (prevTimer) clearTimeout(prevTimer);
       btn.textContent = "已复制";
       if (announceLabel) announce(announceLabel);
-      setTimeout(() => {
-        btn.textContent = idleLabel;
+      const tid = setTimeout(() => {
+        btn.textContent = baseLabel;
+        copyTimers.delete(btn);
       }, 1500);
+      copyTimers.set(btn, tid);
     };
     if (navigator.clipboard && window.isSecureContext) {
       navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
@@ -250,7 +260,7 @@
     document.getElementById("list-status").textContent = "加载软件包清单...";
   }
 
-  function renderErrorState(title, desc, retryFn) {
+  function renderErrorState(title, desc, retryFn, retryLabel) {
     const container = document.getElementById("catalog-root");
     container.setAttribute("aria-busy", "false");
     container.innerHTML = "";
@@ -267,7 +277,7 @@
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "state-btn state-btn-primary";
-    btn.textContent = "重试";
+    btn.textContent = retryLabel || "重试";
     btn.addEventListener("click", retryFn);
     actions.appendChild(btn);
     box.append(h, p, actions);
@@ -794,10 +804,18 @@
 
     const idxLink = document.getElementById("feed-index-link");
     idxLink.href = feedUrl;
+    idxLink.classList.remove("is-disabled");
+    idxLink.removeAttribute("aria-disabled");
+
     const shaLink = document.getElementById("feed-sha-link");
     shaLink.href = metaPath + "/sha256sums";
+    shaLink.classList.remove("is-disabled");
+    shaLink.removeAttribute("aria-disabled");
+
     const footerSha = document.getElementById("footer-sha-link");
     footerSha.href = metaPath + "/sha256sums";
+    footerSha.classList.remove("is-disabled");
+    footerSha.removeAttribute("aria-disabled");
   }
 
   function loadArch(archEntry, initialHash) {
@@ -846,13 +864,25 @@
         document.getElementById("header-target").textContent = data.openwrt_release + " / " + data.arch;
         const summaryEl = document.getElementById("summary-line");
         summaryEl.innerHTML = "";
-        const verSpan = document.createElement("span");
-        verSpan.className = "summary-ver";
-        verSpan.textContent = data.openwrt_release + " · ";
-        summaryEl.append(
-          verSpan,
-          document.createTextNode("ECDSA 签名 · 更新于 " + data.built_at + " · 每日 08:00 增量更新")
-        );
+        const appendItem = (text, cls, title) => {
+          const el = document.createElement("span");
+          el.className = cls || "meta-item";
+          el.textContent = text;
+          if (title) el.title = title;
+          summaryEl.appendChild(el);
+        };
+        appendItem(data.openwrt_release, "meta-item summary-ver");
+        appendItem("ECDSA 签名");
+        appendItem("更新于 " + data.built_at);
+        appendItem("每日自动增量构建");
+        const topCommit = state.catalog?.kenzo_commit || "";
+        if (data.kenzo_commit && topCommit && data.kenzo_commit !== topCommit) {
+          appendItem(
+            "滞后于最新提交",
+            "meta-stale",
+            "本架构停留在 " + data.kenzo_commit + "，最新构建提交为 " + topCommit + "，下次构建将自动补齐"
+          );
+        }
 
         document.getElementById("metric-ok").textContent = String(pkgs.length);
         const totalBytes = pkgs.reduce((acc, p) => acc + (p.size || 0), 0);
@@ -900,8 +930,11 @@
         if (seq !== state.loadSeq) return;
         document.getElementById("summary-line").textContent = "加载 " + archEntry.arch + " 清单失败";
         document.getElementById("list-status").textContent = "加载失败";
-        renderErrorState("无法加载 " + archEntry.arch + " 软件包清单", "请检查网络连接后重试。", () =>
-          loadArch(archEntry, "")
+        renderErrorState(
+          "无法加载 " + archEntry.arch + " 软件包清单",
+          "请检查网络连接后重试。",
+          () => loadArch(archEntry, ""),
+          "重新加载 " + archEntry.arch
         );
       });
   }
@@ -978,8 +1011,10 @@
 
       for (const a of items) {
         const idx = flatIdx++;
+        const optId = "arch-opt-" + idx;
         const btn = document.createElement("button");
         btn.type = "button";
+        btn.id = optId;
         btn.className = "arch-option" + (idx === state.focusedArchIdx ? " is-focused" : "");
         btn.setAttribute("role", "option");
         btn.setAttribute("aria-selected", a.arch === state.currentArch ? "true" : "false");
@@ -991,6 +1026,14 @@
         const metaSpan = document.createElement("span");
         metaSpan.className = "arch-option-meta";
         metaSpan.textContent = a.target + " · " + a.package_count;
+        const topCommit = state.catalog?.kenzo_commit || "";
+        if (a.kenzo_commit && topCommit && a.kenzo_commit !== topCommit) {
+          const staleTag = document.createElement("span");
+          staleTag.className = "arch-option-stale";
+          staleTag.textContent = "滞后";
+          staleTag.title = "停留在 " + a.kenzo_commit + "（最新 " + topCommit + "）";
+          metaSpan.appendChild(staleTag);
+        }
 
         btn.append(nameSpan, metaSpan);
         btn.addEventListener("click", () => {
@@ -1000,6 +1043,8 @@
         archListbox.appendChild(btn);
       }
     }
+    const activeOpt = archListbox.querySelector(".arch-option.is-focused");
+    archSearch.setAttribute("aria-activedescendant", activeOpt ? activeOpt.id : "");
   }
 
   function openArchPopover() {
@@ -1061,7 +1106,7 @@
   });
 
   document.getElementById("copy-print-arch").addEventListener("click", (e) => {
-    copyText("grep DISTRIB_ARCH /etc/openwrt_release", e.currentTarget, "复制", "已复制查询架构命令");
+    copyText("grep DISTRIB_ARCH /etc/openwrt_release", e.currentTarget, "复制命令", "已复制查询架构命令");
   });
 
   /* Search & keyboard shortcuts */
@@ -1115,6 +1160,13 @@
       searchInput.focus();
     } else if (e.key === "Escape" && !archPopover.classList.contains("hidden")) {
       closeArchPopover(true);
+    } else if (
+      e.key === "Escape" &&
+      !feedDrawer.classList.contains("hidden") &&
+      feedDrawer.contains(document.activeElement)
+    ) {
+      setFeedOpen(false);
+      feedToggle.focus();
     }
   });
 
@@ -1249,7 +1301,7 @@
       .catch(() => {
         document.getElementById("summary-line").textContent = "加载架构目录失败";
         document.getElementById("list-status").textContent = "加载失败";
-        renderErrorState("无法读取构建目录", "可能首次构建尚未发布，或网络连接异常。", loadCatalog);
+        renderErrorState("无法读取构建目录", "可能首次构建尚未发布，或网络连接异常。", loadCatalog, "重新加载构建目录");
       });
   }
 
