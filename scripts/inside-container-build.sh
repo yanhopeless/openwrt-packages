@@ -37,15 +37,106 @@ log "Replacing feeds/packages/lang/golang with ${GOLANG_REPO} (${GOLANG_BRANCH})
 rm -rf feeds/packages/lang/golang
 git clone --depth=1 -b "${GOLANG_BRANCH}" "${GOLANG_REPO}" feeds/packages/lang/golang
 
-# Upstream OpenWrt 25.12 APK compatibility fixes (non-invasive, idempotent)
-if [ -f feeds/kenzo/luci-theme-design/Makefile ]; then
-  # apk mkpkg rejects a hyphen in PKG_VERSION (e.g. 5.8.0-20240106 -> 5.8.0.20240106)
-  sed -i -E 's/^(PKG_VERSION:=5\.8\.0)-([0-9]+)$/\1.\2/' feeds/kenzo/luci-theme-design/Makefile
-fi
-if [ -f feeds/kenzo/luci-app-subconverter/Makefile ]; then
-  # Makefile hardcodes $(TOPDIR)/package/$(PKG_NAME)/* instead of $(CURDIR)/*
-  sed -i 's|\$(TOPDIR)/package/\$(PKG_NAME)|$(CURDIR)|g' feeds/kenzo/luci-app-subconverter/Makefile
-fi
+# Upstream OpenWrt 25.12 APK & GitHub Releases compatibility fixes (non-invasive, idempotent)
+python3 - <<'PYEOF'
+import re
+from pathlib import Path
+
+applied = []
+
+# 1. GitHub Releases silently rewrites '~' -> '.' in release asset filenames, breaking `apk add` (404)
+#    and causing asset pruning to drop every tilde-versioned package (LuCI i18n, git apps, ddnsto).
+luci_mk = Path("feeds/luci/luci.mk")
+if luci_mk.is_file():
+    txt = luci_mk.read_text(encoding="utf-8", errors="replace")
+    new_txt = txt.replace(
+        "printf '%s.%05d~%s' \"$$yday\" \"$$secs\" \"$$2\"",
+        "printf '%s.%05d' \"$$yday\" \"$$secs\"",
+    )
+    if new_txt != txt:
+        luci_mk.write_text(new_txt, encoding="utf-8")
+        applied.append("feeds/luci/luci.mk (strip ~hash for GitHub Releases)")
+
+pkg_defaults = Path("include/package-defaults.mk")
+if pkg_defaults.is_file():
+    txt = pkg_defaults.read_text(encoding="utf-8", errors="replace")
+    old_block = (
+        "  ifneq ($(PKG_VERSION),)\n"
+        "    ifneq ($(PKG_RELEASE),)\n"
+        "      VERSION:=$(PKG_VERSION)-r$(PKG_RELEASE)\n"
+        "    else\n"
+        "      VERSION:=$(PKG_VERSION)\n"
+        "    endif\n"
+        "  else\n"
+        "    VERSION:=$(PKG_RELEASE)\n"
+        "  endif"
+    )
+    new_block = (
+        "  _APK_SAFE_VER:=$(if $(filter feeds/kenzo/% feeds/small/%,$(SOURCE)),$(firstword $(subst ~, ,$(PKG_VERSION))),$(PKG_VERSION))\n"
+        "  ifneq ($(_APK_SAFE_VER),)\n"
+        "    ifneq ($(PKG_RELEASE),)\n"
+        "      VERSION:=$(_APK_SAFE_VER)-r$(PKG_RELEASE)\n"
+        "    else\n"
+        "      VERSION:=$(_APK_SAFE_VER)\n"
+        "    endif\n"
+        "  else\n"
+        "    VERSION:=$(PKG_RELEASE)\n"
+        "  endif"
+    )
+    if old_block in txt:
+        pkg_defaults.write_text(txt.replace(old_block, new_block, 1), encoding="utf-8")
+        applied.append("include/package-defaults.mk (strip ~hash for kenzo/small)")
+
+# 2. luci-theme-design: apk mkpkg rejects a hyphen in PKG_VERSION (e.g. 5.8.0-20240106 -> 5.8.0.20240106)
+p = Path("feeds/kenzo/luci-theme-design/Makefile")
+if p.is_file():
+    txt = p.read_text(encoding="utf-8", errors="replace")
+    new_txt = re.sub(r"^(PKG_VERSION:=[0-9]+(?:\.[0-9]+)+)-([0-9]{6,})\s*$", r"\1.\2", txt, flags=re.M)
+    if new_txt != txt:
+        p.write_text(new_txt, encoding="utf-8")
+        applied.append("luci-theme-design (PKG_VERSION hyphen)")
+
+# 3. luci-app-subconverter: Makefile hardcodes $(TOPDIR)/package/$(PKG_NAME)/* instead of $(CURDIR)/*
+p = Path("feeds/kenzo/luci-app-subconverter/Makefile")
+if p.is_file():
+    txt = p.read_text(encoding="utf-8", errors="replace")
+    new_txt = txt.replace("$(TOPDIR)/package/$(PKG_NAME)", "$(CURDIR)")
+    if new_txt != txt:
+        p.write_text(new_txt, encoding="utf-8")
+        applied.append("luci-app-subconverter (CURDIR)")
+
+# 4. ddnsto: prebuilt upstream tarball only ships x86_64/aarch64/arm/mipsel binaries
+p = Path("feeds/kenzo/ddnsto/Makefile")
+if p.is_file():
+    txt = p.read_text(encoding="utf-8", errors="replace")
+    if "@(" not in txt:
+        new_txt = re.sub(r"^(\s*DEPENDS:=)\s*$", r"\1@(x86_64||aarch64||arm||mipsel)", txt, count=1, flags=re.M)
+        if new_txt != txt:
+            p.write_text(new_txt, encoding="utf-8")
+            applied.append("ddnsto (arch DEPENDS)")
+
+# 5. tower: Go package missing $(GO_ARCH_DEPENDS) (fails on armeb / 32-bit powerpc)
+p = Path("feeds/kenzo/tower/Makefile")
+if p.is_file():
+    txt = p.read_text(encoding="utf-8", errors="replace")
+    if "GO_ARCH_DEPENDS" not in txt:
+        new_txt = re.sub(r"^(\s*DEPENDS:=)(.*)$", r"\1$(GO_ARCH_DEPENDS) \2", txt, count=1, flags=re.M)
+        if new_txt != txt:
+            p.write_text(new_txt, encoding="utf-8")
+            applied.append("tower (GO_ARCH_DEPENDS)")
+
+# 6. openlist2: modernc.org/libc (pure-Go SQLite) lacks big-endian powerpc64 build constraints
+p = Path("feeds/kenzo/openlist2/Makefile")
+if p.is_file():
+    txt = p.read_text(encoding="utf-8", errors="replace")
+    if "powerpc64" not in txt:
+        new_txt = re.sub(r"^(\s*DEPENDS:=\$\(GO_ARCH_DEPENDS\))(.*)$", r"\1 @!powerpc64\2", txt, count=1, flags=re.M)
+        if new_txt != txt:
+            p.write_text(new_txt, encoding="utf-8")
+            applied.append("openlist2 (!powerpc64)")
+
+print(f"[compat] Applied {len(applied)} patch(es): {', '.join(applied) if applied else 'none'}")
+PYEOF
 
 log "Installing feeds..."
 ./scripts/feeds install -a -p kenzo
@@ -153,14 +244,17 @@ PYEOF
   SEL_COUNT="$(grep -c '^CONFIG_PACKAGE_.*=m$' .config || true)"
   log "Configured ${SEL_COUNT} module packages in .config."
 
+  : > /staging/.skipped_arch
   # Filter candidate source dirs to those with at least one enabled subpackage for this arch
-  mapfile -t ALL_PKGS < <(python3 - "$SDK_DIR/feeds/kenzo.index" "$SDK_DIR/.config" "${CANDIDATE_PKGS[@]}" <<'PYEOF'
+  mapfile -t ALL_PKGS < <(python3 - "$SDK_DIR/feeds/kenzo.index" "$SDK_DIR/.config" "$SDK_DIR/tmp/.config-package.in" "${CANDIDATE_PKGS[@]}" <<'PYEOF'
+import re
 import sys
 from pathlib import Path
 
 index_path = Path(sys.argv[1])
 config_path = Path(sys.argv[2])
-candidates = sys.argv[3:]
+kconfig_path = Path(sys.argv[3])
+candidates = sys.argv[4:]
 
 enabled = set()
 for line in config_path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -186,8 +280,23 @@ for src in candidates:
     else:
         skipped_arch.append(src)
 
+Path("/staging/.skipped_arch").write_text(
+    ("\n".join(skipped_arch) + "\n") if skipped_arch else "", encoding="utf-8"
+)
+
 if skipped_arch:
-    print(f"[container] Skipped {len(skipped_arch)} arch-unsupported package(s): {' '.join(skipped_arch)}", file=sys.stderr)
+    print(f"[container] Skipped {len(skipped_arch)} arch/dep-unsupported package(s): {' '.join(skipped_arch)}", file=sys.stderr)
+    if kconfig_path.is_file():
+        kc = kconfig_path.read_text(encoding="utf-8", errors="replace")
+        for src in skipped_arch:
+            for pkg in sorted(src_to_pkgs.get(src, set())):
+                if pkg.startswith("luci-i18n-"):
+                    continue
+                m = re.search(rf"(?ms)^config PACKAGE_{re.escape(pkg)}\n(.*?)(?=^\S|\Z)", kc)
+                if m:
+                    deps = [l.strip() for l in m.group(1).splitlines() if l.strip().startswith("depends on ")]
+                    if deps:
+                        print(f"[container]   why skipped {pkg}: {'; '.join(deps)}", file=sys.stderr)
 PYEOF
   )
 
@@ -291,16 +400,19 @@ PYEOF
   fi
 
   # Pre-build toolchain once (~2s in SDK) so staging_dir/pkginfo has libc.so / libgcc_s.so.1 provides for Go/C packages
-  if [ -d package/libs/toolchain ]; then
-    log "Pre-building toolchain (libc/libgcc provides)..."
-    make package/libs/toolchain/compile -j"${BUILD_JOBS}" V=s > /staging/logs/_toolchain.log 2>&1 \
-      && rm -f /staging/logs/_toolchain.log \
-      || log "WARN: package/libs/toolchain pre-build failed (see logs/_toolchain.log); continuing."
+  TOOLCHAIN_TARGET=""
+  if [ -d package/toolchain ]; then
+    TOOLCHAIN_TARGET="package/toolchain/compile"
+  elif [ -d package/libs/toolchain ]; then
+    TOOLCHAIN_TARGET="package/libs/toolchain/compile"
   elif [ -d package/feeds/base/toolchain ]; then
-    log "Pre-building base/toolchain (libc/libgcc provides)..."
-    make package/feeds/base/toolchain/compile -j"${BUILD_JOBS}" V=s > /staging/logs/_toolchain.log 2>&1 \
+    TOOLCHAIN_TARGET="package/feeds/base/toolchain/compile"
+  fi
+  if [ -n "$TOOLCHAIN_TARGET" ]; then
+    log "Pre-building ${TOOLCHAIN_TARGET} (libc/libgcc provides)..."
+    make "${TOOLCHAIN_TARGET}" -j"${BUILD_JOBS}" V=s > /staging/logs/_toolchain.log 2>&1 \
       && rm -f /staging/logs/_toolchain.log \
-      || log "WARN: package/feeds/base/toolchain pre-build failed (see logs/_toolchain.log); continuing."
+      || log "WARN: ${TOOLCHAIN_TARGET} pre-build failed (see logs/_toolchain.log); continuing."
   fi
 
   # Pre-build luci-base/host (po2lmo) once (~3s) so all LuCI packages can compile .po -> .lmo
@@ -485,6 +597,11 @@ shopt -u nullglob
 if [ "${#APKS[@]}" -eq 0 ]; then
   log "ERROR: zero .apk files produced!"
   exit 1
+fi
+
+if ls *~*.apk >/dev/null 2>&1; then
+  log "WARN: found APK filename(s) containing '~' (GitHub Releases rewrites '~' to '.'):"
+  ls -1 *~*.apk
 fi
 
 log "Generating signed packages.adb for ${#APKS[@]} APK files..."

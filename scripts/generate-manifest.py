@@ -60,6 +60,7 @@ def main() -> None:
     ap.add_argument("--prev-manifest", default="")
     ap.add_argument("--rebuilt-pkgs", default="")
     ap.add_argument("--removed-pkgs", default="")
+    ap.add_argument("--skipped-pkgs", default="")
     args = ap.parse_args()
 
     staging = Path(args.staging)
@@ -96,6 +97,7 @@ def main() -> None:
 
     rebuilt_set = set(args.rebuilt_pkgs.split())
     removed_set = set(args.removed_pkgs.split())
+    skipped_set = set(args.skipped_pkgs.split())
 
     merged_failed: dict[str, dict] = {}
     if args.build_mode == "incremental" and args.prev_manifest and Path(args.prev_manifest).is_file():
@@ -103,7 +105,7 @@ def main() -> None:
             prev_data = json.loads(Path(args.prev_manifest).read_text(encoding="utf-8"))
             for item in prev_data.get("failed", []):
                 src = item.get("source", "")
-                if src and src not in rebuilt_set and src not in removed_set:
+                if src and src not in rebuilt_set and src not in removed_set and src not in skipped_set:
                     merged_failed[src] = item
         except Exception:
             pass

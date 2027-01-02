@@ -683,6 +683,11 @@ jobs:
           TAG="${OPENWRT_SERIES}-${OPENWRT_ARCH}"
           DOWNLOAD_BASE="https://github.com/${GITHUB_REPO}/releases/download/${TAG}"
 
+          SKIPPED_ARCH=""
+          if [ -f "out/${OPENWRT_ARCH}/.skipped_arch" ]; then
+            SKIPPED_ARCH="$(tr '\n' ' ' < "out/${OPENWRT_ARCH}/.skipped_arch")"
+          fi
+
           python3 scripts/generate-manifest.py \
             --staging "out/${OPENWRT_ARCH}" \
             --release "$OPENWRT_RELEASE" \
@@ -700,9 +705,10 @@ jobs:
             --build-mode "$EFFECTIVE_MODE" \
             --prev-manifest "prev/${OPENWRT_ARCH}/manifest.json" \
             --rebuilt-pkgs "$ONLY_ARG" \
-            --removed-pkgs "$REMOVED_PKGS"
+            --removed-pkgs "$REMOVED_PKGS" \
+            --skipped-pkgs "${SKIP_ARG} ${SKIPPED_ARCH}"
 
-          rm -f "out/${OPENWRT_ARCH}/failed.tsv"
+          rm -f "out/${OPENWRT_ARCH}/failed.tsv" "out/${OPENWRT_ARCH}/.skipped_arch"
           rm -rf work .run-keys "prev/${OPENWRT_ARCH}"
 
           # Prepare tiny metadata-only bundle for GitHub Pages publish job
@@ -732,16 +738,25 @@ jobs:
 
           sleep $((RANDOM % 6))
 
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" \
-              --title "OpenWrt ${OPENWRT_SERIES} · ${OPENWRT_ARCH}" \
-              --notes "$NOTES" \
-              --latest=false
-          else
-            gh release edit "$TAG" \
-              --title "OpenWrt ${OPENWRT_SERIES} · ${OPENWRT_ARCH}" \
-              --notes "$NOTES"
-          fi
+          for attempt in 1 2 3; do
+            if ! gh release view "$TAG" >/dev/null 2>&1; then
+              if gh release create "$TAG" \
+                --title "OpenWrt ${OPENWRT_SERIES} · ${OPENWRT_ARCH}" \
+                --notes "$NOTES" \
+                --latest=false; then
+                break
+              fi
+            else
+              if gh release edit "$TAG" \
+                --title "OpenWrt ${OPENWRT_SERIES} · ${OPENWRT_ARCH}" \
+                --notes "$NOTES"; then
+                break
+              fi
+            fi
+            [ "$attempt" -lt 3 ] || exit 1
+            echo "Retry release create/edit (attempt ${attempt})..."
+            sleep $((attempt * 10))
+          done
 
           # Upload only newly compiled .apk files (all .apk in full mode, changed .apk only in incremental mode)
           UPLOAD_APKS=()
