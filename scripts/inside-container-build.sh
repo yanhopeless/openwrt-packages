@@ -72,12 +72,11 @@ if pkg_defaults.is_file():
         "  endif"
     )
     new_block = (
-        "  _APK_SAFE_VER:=$(if $(filter feeds/kenzo/% feeds/small/%,$(SOURCE)),$(firstword $(subst ~, ,$(PKG_VERSION))),$(PKG_VERSION))\n"
-        "  ifneq ($(_APK_SAFE_VER),)\n"
+        "  ifneq ($(PKG_VERSION),)\n"
         "    ifneq ($(PKG_RELEASE),)\n"
-        "      VERSION:=$(_APK_SAFE_VER)-r$(PKG_RELEASE)\n"
+        "      VERSION:=$(if $(filter feeds/kenzo/% feeds/small/%,$(patsubst $(TOPDIR)/%,%,$(if $(__pkg_source_makefile),$(__pkg_source_makefile),$(CURDIR)))),$(firstword $(subst ~, ,$(PKG_VERSION))),$(PKG_VERSION))-r$(PKG_RELEASE)\n"
         "    else\n"
-        "      VERSION:=$(_APK_SAFE_VER)\n"
+        "      VERSION:=$(if $(filter feeds/kenzo/% feeds/small/%,$(patsubst $(TOPDIR)/%,%,$(if $(__pkg_source_makefile),$(__pkg_source_makefile),$(CURDIR)))),$(firstword $(subst ~, ,$(PKG_VERSION))),$(PKG_VERSION))\n"
         "    endif\n"
         "  else\n"
         "    VERSION:=$(PKG_RELEASE)\n"
@@ -292,7 +291,7 @@ if skipped_arch:
             for pkg in sorted(src_to_pkgs.get(src, set())):
                 if pkg.startswith("luci-i18n-"):
                     continue
-                m = re.search(rf"(?ms)^config PACKAGE_{re.escape(pkg)}\n(.*?)(?=^\S|\Z)", kc)
+                m = re.search(rf"(?ms)^\s*config PACKAGE_{re.escape(pkg)}\n(.*?)(?=^\s*(?:config|menuconfig|menu|endmenu|if|endif|choice|endchoice)\b|\Z)", kc)
                 if m:
                     deps = [l.strip() for l in m.group(1).splitlines() if l.strip().startswith("depends on ")]
                     if deps:
